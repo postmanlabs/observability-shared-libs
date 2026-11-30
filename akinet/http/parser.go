@@ -177,12 +177,13 @@ func (p *httpParser) consume(input memview.MemView) (done bool, end int64, err e
 
 		// Scan the accumulated header bytes followed by the input without copying
 		// the input; it is only copied if it has to outlive this call.
+		// DeepCopy is required here b/c Append will modify the headerBuf.buf slice.
 		headerBuf := p.headerBuf.DeepCopy()
 		headerBuf.Append(input)
 
 		headerEnd := p.findHeaderEnd(headerBuf)
 		if headerEnd < 0 {
-			// Copy the input as the caller assumes its consumed
+			// Copy the input as the caller assumes it's consumed
 			p.headerBuf.Append(dup(input))
 			return false, 0, nil
 		}
@@ -297,7 +298,10 @@ func (p *httpParser) consumeBody(input memview.MemView, pos int64) (done bool, e
 		switch p.state {
 		case stateFixedBody:
 			take := min64(p.bodyRemaining, n-pos)
-			p.writeBody(input.SubView(pos, pos+take))
+			err := p.writeBody(input.SubView(pos, pos+take))
+			if err != nil {
+				return false, 0, err
+			}
 			pos += take
 			p.bodyRemaining -= take
 			if p.bodyRemaining == 0 {
@@ -306,7 +310,10 @@ func (p *httpParser) consumeBody(input memview.MemView, pos int64) (done bool, e
 			return false, 0, nil
 
 		case stateUntilClose:
-			p.writeBody(input.SubView(pos, n))
+			err := p.writeBody(input.SubView(pos, n))
+			if err != nil {
+				return false, 0, err
+			}
 			return false, 0, nil
 
 		case stateChunkSize, stateChunkTrailer:
@@ -348,7 +355,10 @@ func (p *httpParser) consumeBody(input memview.MemView, pos int64) (done bool, e
 				return false, 0, nil
 			}
 			take := min64(p.bodyRemaining, n-pos)
-			p.writeBody(input.SubView(pos, pos+take))
+			err := p.writeBody(input.SubView(pos, pos+take))
+			if err != nil {
+				return false, 0, err
+			}
 			pos += take
 			p.bodyRemaining -= take
 			if p.bodyRemaining == 0 {
@@ -389,10 +399,11 @@ func (p *httpParser) readLine(input memview.MemView, pos int64) (line string, ne
 		eol = nl
 	}
 
-	p.lineBuf = appendFromMemView(p.lineBuf, input.SubView(pos, eol))
-	if len(p.lineBuf) > maxChunkLineLength {
+	if int64(len(p.lineBuf))+(eol-pos) > maxChunkLineLength {
 		return "", 0, false, errors.New("malformed chunked encoding: line too long")
 	}
+
+	p.lineBuf = appendFromMemView(p.lineBuf, input.SubView(pos, eol))
 
 	if nl < 0 {
 		return "", eol, false, nil
@@ -403,14 +414,17 @@ func (p *httpParser) readLine(input memview.MemView, pos int64) (line string, ne
 	return line, nl + 1, true, nil
 }
 
-func (p *httpParser) writeBody(data memview.MemView) {
+func (p *httpParser) writeBody(data memview.MemView) error {
 	if p.bodyTruncated || data.Len() == 0 {
-		return
+		return nil
 	}
 	if _, err := p.body.ReadFrom(data.CreateReader()); errors.Is(err, buffer_pool.ErrEmptyPool) {
 		// Keep framing the rest of the body, but let the next level handle a body
 		// that was truncated.
 		p.bodyTruncated = true
+		return nil
+	} else {
+		return err
 	}
 }
 
