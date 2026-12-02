@@ -16,7 +16,6 @@ import (
 
 	"github.com/akitasoftware/akita-libs/akinet"
 	"github.com/akitasoftware/akita-libs/buffer_pool"
-	"github.com/akitasoftware/akita-libs/memview"
 )
 
 var (
@@ -32,8 +31,6 @@ const (
 )
 
 var (
-	lf = []byte{'\n'}
-
 	bufioReaderPool = sync.Pool{
 		New: func() any { return bufio.NewReader(nil) },
 	}
@@ -89,15 +86,9 @@ type httpParser struct {
 
 	state parseState
 
-	// Input accumulated while in stateHeaders.
-	headerBuf memview.MemView
-
-	// Offset in headerBuf from which to resume scanning for the end of the
-	// header block.
-	headerScanPos int64
-
-	// Partial line accumulated while reading chunk-size or trailer lines.
-	lineBuf []byte
+	// Offset in the pending input from which to resume scanning for the end of
+	// the header block.
+	headerScanPos int
 
 	// Remaining bytes in a Content-Length body or in the current chunk.
 	bodyRemaining int64
@@ -130,22 +121,23 @@ func (p *httpParser) Name() string {
 	return "HTTP/1.x Response Parser"
 }
 
-// Any bytes in `input` that were consumed and not returned via `unused`
-// can be discarded.
-func (p *httpParser) Parse(input memview.MemView, isEnd bool) (result akinet.ParsedNetworkContent, unused memview.MemView, totalBytesConsumed int64, err error) {
-	consumedBefore := p.totalBytesConsumed
-	p.totalBytesConsumed += input.Len()
+// Advances `input` past the bytes that were consumed. Once a result is
+// returned, any bytes left in `input` belong to the next message. Otherwise,
+// any bytes left in `input` are an incomplete header block or chunked-body
+// line, which must be supplied again, followed by more data, on the next call.
+func (p *httpParser) Parse(input *akinet.ParseBuffer, isEnd bool) (result akinet.ParsedNetworkContent, err error) {
+	remainingBefore := input.Remaining()
 
-	done, end, err := p.consume(input)
+	done, err := p.consume(input)
 	if err != nil {
 		p.releaseBody()
-		return nil, memview.MemView{}, p.totalBytesConsumed, err
+		input.Advance(input.Remaining())
+		return nil, err
 	}
 
+	p.totalBytesConsumed += int64(remainingBefore - input.Remaining())
 	if done {
-		unused = input.SubView(end, input.Len())
-		p.totalBytesConsumed = consumedBefore + end
-		return p.result(), unused, p.totalBytesConsumed, nil
+		return p.result(), nil
 	}
 
 	// If no more input is forthcoming, finish with what we have. This case
@@ -156,77 +148,73 @@ func (p *httpParser) Parse(input memview.MemView, isEnd bool) (result akinet.Par
 	// finish anyway. This will leave the input stream in a state where it
 	// probably can't find the next header until the accumulated data in the
 	// reassembly buffer is all skipped.
-	if isEnd || p.totalBytesConsumed > p.maxHttpLength {
+	//
+	// Count the pending bytes too, so that an endless header block is cut off.
+	// They are part of this message, so they are consumed when it is finished.
+	if isEnd || p.totalBytesConsumed+int64(input.Remaining()) > p.maxHttpLength {
+		p.totalBytesConsumed += int64(input.Remaining())
+		input.Advance(input.Remaining())
 		if p.state == stateHeaders {
-			p.headerBuf = memview.MemView{}
-			return nil, memview.MemView{}, p.totalBytesConsumed, io.ErrUnexpectedEOF
+			return nil, io.ErrUnexpectedEOF
 		}
-		return p.result(), memview.MemView{}, p.totalBytesConsumed, nil
+		return p.result(), nil
 	}
 
-	return nil, memview.MemView{}, p.totalBytesConsumed, nil
+	return nil, nil
 }
 
-// Feeds input to the state machine. Returns done=true and the offset in input
-// just past the end of the message once the message is complete.
-func (p *httpParser) consume(input memview.MemView) (done bool, end int64, err error) {
-	pos := int64(0)
-
+// Feeds input to the state machine, advancing input past the bytes consumed.
+// Returns done=true once the message is complete, leaving input at the byte
+// just past the end of the message. Otherwise, all of input is consumed,
+// except for an incomplete header block, which is left in input.
+func (p *httpParser) consume(input *akinet.ParseBuffer) (done bool, err error) {
 	if p.state == stateHeaders {
-		prevLen := p.headerBuf.Len()
+		buf := input.Bytes()
 
-		// Scan the accumulated header bytes followed by the input without copying
-		// the input; it is only copied if it has to outlive this call.
-		// DeepCopy is required here b/c Append will modify the headerBuf.buf slice.
-		headerBuf := p.headerBuf.DeepCopy()
-		headerBuf.Append(input)
-
-		headerEnd := p.findHeaderEnd(headerBuf)
+		headerEnd := p.findHeaderEnd(buf)
 		if headerEnd < 0 {
-			// Copy the input as the caller assumes it's consumed
-			p.headerBuf.Append(dup(input))
-			return false, 0, nil
+			return false, nil
 		}
 
 		// The end of the header block is always in the latest input, since we
 		// would have found it earlier otherwise.
-		pos = headerEnd - prevLen
+		input.Advance(uint(headerEnd))
 
-		header := headerBuf.SubView(0, headerEnd)
-		p.headerBuf = memview.MemView{}
+		header := buf[:headerEnd]
 		if err := p.parseHeader(header); err != nil {
-			return false, 0, err
+			return false, err
 		}
 	}
 
-	return p.consumeBody(input, pos)
+	return p.consumeBody(input)
 }
 
 // Scans buf for the empty line that terminates the header block. Returns the
 // offset just past the empty line, or -1 if it has not been seen yet.
-func (p *httpParser) findHeaderEnd(buf memview.MemView) int64 {
+func (p *httpParser) findHeaderEnd(buf []byte) int {
 	for {
-		nl := buf.Index(p.headerScanPos, lf)
+		nl := bytes.IndexByte(buf[p.headerScanPos:], '\n')
 		if nl < 0 {
-			p.headerScanPos = buf.Len()
+			p.headerScanPos = len(buf)
 			return -1
 		}
+		nl += p.headerScanPos
 
 		// Look at what follows the line terminator: "\n" or "\r\n" is an empty
 		// line.
-		if nl+1 >= buf.Len() {
+		if nl+1 >= len(buf) {
 			p.headerScanPos = nl
 			return -1
 		}
-		switch buf.GetByte(nl + 1) {
+		switch buf[nl+1] {
 		case '\n':
 			return nl + 2
 		case '\r':
-			if nl+2 >= buf.Len() {
+			if nl+2 >= len(buf) {
 				p.headerScanPos = nl
 				return -1
 			}
-			if buf.GetByte(nl+2) == '\n' {
+			if buf[nl+2] == '\n' {
 				return nl + 3
 			}
 		}
@@ -235,9 +223,9 @@ func (p *httpParser) findHeaderEnd(buf memview.MemView) int64 {
 }
 
 // Parses a complete header block and determines how the body is framed.
-func (p *httpParser) parseHeader(header memview.MemView) error {
+func (p *httpParser) parseHeader(header []byte) error {
 	br := bufioReaderPool.Get().(*bufio.Reader)
-	br.Reset(header.CreateReader())
+	br.Reset(bytes.NewReader(header))
 	defer func() {
 		br.Reset(nil)
 		bufioReaderPool.Put(br)
@@ -247,9 +235,7 @@ func (p *httpParser) parseHeader(header memview.MemView) error {
 	var contentLength int64
 	var transferEncoding []string
 	if p.isRequest {
-
 		req, err := http.ReadRequest(br)
-
 		if err != nil {
 			return err
 		}
@@ -291,45 +277,34 @@ func (p *httpParser) parseHeader(header memview.MemView) error {
 	return nil
 }
 
-// Consumes body bytes from input starting at pos.
-func (p *httpParser) consumeBody(input memview.MemView, pos int64) (done bool, end int64, err error) {
-	n := input.Len()
+// Consumes body bytes from input, advancing input past the bytes consumed.
+func (p *httpParser) consumeBody(input *akinet.ParseBuffer) (done bool, err error) {
 	for {
 		switch p.state {
 		case stateFixedBody:
-			take := min64(p.bodyRemaining, n-pos)
-			err := p.writeBody(input.SubView(pos, pos+take))
-			if err != nil {
-				return false, 0, err
-			}
-			pos += take
-			p.bodyRemaining -= take
-			if p.bodyRemaining == 0 {
-				return true, pos, nil
-			}
-			return false, 0, nil
+			return p.consumeBodyBytes(input)
 
 		case stateUntilClose:
-			err := p.writeBody(input.SubView(pos, n))
+			err := p.writeBody(input.Bytes())
 			if err != nil {
-				return false, 0, err
+				return false, err
 			}
-			return false, 0, nil
+			input.Advance(input.Remaining())
+			return false, nil
 
 		case stateChunkSize, stateChunkTrailer:
-			line, newPos, ok, err := p.readLine(input, pos)
+			line, ok, err := p.readLine(input)
 			if err != nil {
-				return false, 0, err
+				return false, err
 			}
 			if !ok {
-				return false, 0, nil
+				return false, nil
 			}
-			pos = newPos
 
 			if p.state == stateChunkTrailer {
 				// Trailers are ignored. An empty line ends the message.
 				if line == "" {
-					return true, pos, nil
+					return true, nil
 				}
 				continue
 			}
@@ -341,7 +316,7 @@ func (p *httpParser) consumeBody(input memview.MemView, pos int64) (done bool, e
 			line = strings.TrimRight(line, " \t")
 			size, err := strconv.ParseUint(line, 16, 64)
 			if err != nil || size > math.MaxInt64 {
-				return false, 0, errors.Errorf("malformed chunk size %q", line)
+				return false, errors.Errorf("malformed chunk size %q", line)
 			}
 			if size == 0 {
 				p.state = stateChunkTrailer
@@ -351,74 +326,77 @@ func (p *httpParser) consumeBody(input memview.MemView, pos int64) (done bool, e
 			}
 
 		case stateChunkData:
-			if pos == n {
-				return false, 0, nil
+			if input.Remaining() == 0 {
+				return false, nil
 			}
-			take := min64(p.bodyRemaining, n-pos)
-			err := p.writeBody(input.SubView(pos, pos+take))
+			chunkDone, err := p.consumeBodyBytes(input)
 			if err != nil {
-				return false, 0, err
+				return false, err
 			}
-			pos += take
-			p.bodyRemaining -= take
-			if p.bodyRemaining == 0 {
+			if chunkDone {
 				p.state = stateChunkDataCRLF
 				p.sawChunkCR = false
 			}
 
 		case stateChunkDataCRLF:
-			if pos == n {
-				return false, 0, nil
+			buf := input.Bytes()
+			if len(buf) == 0 {
+				return false, nil
 			}
-			b := input.GetByte(pos)
-			pos++
+			b := buf[0]
+			input.Advance(1)
 			switch {
 			case b == '\r' && !p.sawChunkCR:
 				p.sawChunkCR = true
 			case b == '\n':
 				p.state = stateChunkSize
 			default:
-				return false, 0, errors.New("malformed chunked encoding: missing CRLF after chunk data")
+				return false, errors.New("malformed chunked encoding: missing CRLF after chunk data")
 			}
 
 		default:
-			return false, 0, errors.Errorf("unexpected HTTP parser state %d", p.state)
+			return false, errors.Errorf("unexpected HTTP parser state %d", p.state)
 		}
 	}
 }
 
-// Reads a line from input starting at pos, combining it with any partial line
-// left over from previous input. Returns ok=false if the line is incomplete.
-// The returned line excludes the line terminator.
-func (p *httpParser) readLine(input memview.MemView, pos int64) (line string, newPos int64, ok bool, err error) {
-	var eol int64
-	nl := input.Index(pos, lf)
-	if nl < 0 {
-		eol = input.Len()
-	} else {
-		eol = nl
+// Consumes up to bodyRemaining bytes of body from input, advancing input past
+// them. Returns true once bodyRemaining reaches zero.
+func (p *httpParser) consumeBodyBytes(input *akinet.ParseBuffer) (bool, error) {
+	buf := input.Bytes()
+	take := int(min64(p.bodyRemaining, int64(len(buf))))
+	if err := p.writeBody(buf[:take]); err != nil {
+		return false, err
 	}
-
-	if int64(len(p.lineBuf))+(eol-pos) > maxChunkLineLength {
-		return "", 0, false, errors.New("malformed chunked encoding: line too long")
-	}
-
-	p.lineBuf = appendFromMemView(p.lineBuf, input.SubView(pos, eol))
-
-	if nl < 0 {
-		return "", eol, false, nil
-	}
-
-	line = string(bytes.TrimSuffix(p.lineBuf, []byte{'\r'}))
-	p.lineBuf = p.lineBuf[0:0]
-	return line, nl + 1, true, nil
+	input.Advance(uint(take))
+	p.bodyRemaining -= int64(take)
+	return p.bodyRemaining == 0, nil
 }
 
-func (p *httpParser) writeBody(data memview.MemView) error {
-	if p.bodyTruncated || data.Len() == 0 {
+// Reads a line from input and advances input past it. Returns ok=false if the
+// line is incomplete, in which case input is left unconsumed. The returned line
+// excludes the line terminator.
+func (p *httpParser) readLine(input *akinet.ParseBuffer) (line string, ok bool, err error) {
+	buf := input.Bytes()
+	nl := bytes.IndexByte(buf, '\n')
+	if nl > maxChunkLineLength || (nl < 0 && len(buf) > maxChunkLineLength) {
+		return "", false, errors.New("malformed chunked encoding: line too long")
+	}
+	if nl < 0 {
+		return "", false, nil
+	}
+
+	line = string(bytes.TrimSuffix(buf[:nl], []byte{'\r'}))
+
+	input.Advance(uint(nl + 1))
+	return line, true, nil
+}
+
+func (p *httpParser) writeBody(data []byte) error {
+	if p.bodyTruncated || len(data) == 0 {
 		return nil
 	}
-	if _, err := p.body.ReadFrom(data.CreateReader()); errors.Is(err, buffer_pool.ErrEmptyPool) {
+	if _, err := p.body.Write(data); errors.Is(err, buffer_pool.ErrEmptyPool) {
 		// Keep framing the rest of the body, but let the next level handle a body
 		// that was truncated.
 		p.bodyTruncated = true
@@ -456,7 +434,6 @@ func newHTTPParser(isRequest bool, bidiID akinet.TCPBidiID, seq, ack reassembly.
 		seq:           seq,
 		ack:           ack,
 		state:         stateHeaders,
-		lineBuf:       make([]byte, 0, 64),
 	}
 }
 
@@ -465,34 +442,4 @@ func min64(a, b int64) int64 {
 		return a
 	}
 	return b
-}
-
-func dup(src memview.MemView) memview.MemView {
-	dst := make([]byte, src.Len())
-	n, err := src.CreateReader().Read(dst)
-	if err != nil || n != len(dst) {
-		panic("unexpected MemView dup failed")
-	}
-	return memview.New(dst)
-}
-
-func appendFromMemView(dst []byte, src memview.MemView) []byte {
-	pos := len(dst)
-	cnt := int(src.Len())
-	dst = extend(dst, len(dst)+cnt)
-	n, err := src.CreateReader().Read(dst[pos:])
-	if err != nil || n != cnt {
-		panic("unexpected appendFromMemView failed")
-	}
-	return dst
-}
-
-func extend(what []byte, newSize int) []byte {
-	if newSize <= cap(what) {
-		return what[:newSize]
-	} else {
-		res := make([]byte, newSize, 2*newSize)
-		copy(res, what)
-		return res
-	}
 }

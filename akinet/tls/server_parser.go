@@ -28,32 +28,30 @@ func (*tlsServerHelloParser) Name() string {
 	return "TLS 1.2/1.3 Server-Hello Parser"
 }
 
-func (parser *tlsServerHelloParser) Parse(input memview.MemView, isEnd bool) (result akinet.ParsedNetworkContent, unused memview.MemView, totalBytesConsumed int64, err error) {
-	result, numBytesConsumed, err := parser.parse(input)
+func (parser *tlsServerHelloParser) Parse(input *akinet.ParseBuffer, isEnd bool) (result akinet.ParsedNetworkContent, err error) {
+	prevLen := parser.allInput.Len()
+	result, numBytesConsumed, err := parser.parse(input.Bytes())
 	// It's an error if we're at the end and we don't yet have a result.
 	if isEnd && result == nil && err == nil {
 		// We never got the full TLS record. This is an error.
 		err = errors.New("incomplete TLS record for Server Hello")
 	}
 
-	totalBytesConsumed = parser.allInput.Len()
-
-	if err != nil {
-		return result, memview.MemView{}, totalBytesConsumed, err
+	if err != nil || result == nil {
+		input.Advance(input.Remaining())
+		return result, err
 	}
 
-	if result != nil {
-		unused = parser.allInput.SubView(numBytesConsumed, parser.allInput.Len())
-		totalBytesConsumed -= unused.Len()
-		return result, unused, totalBytesConsumed, nil
-	}
-
-	return nil, memview.MemView{}, totalBytesConsumed, nil
+	// The message always ends in the latest input, since we would have parsed
+	// it earlier otherwise.
+	input.Advance(uint(numBytesConsumed - prevLen))
+	return result, nil
 }
 
-func (parser *tlsServerHelloParser) parse(input memview.MemView) (result akinet.ParsedNetworkContent, numBytesConsumed int64, err error) {
-	// Add the incoming bytes to our buffer.
-	parser.allInput.Append(input)
+func (parser *tlsServerHelloParser) parse(input []byte) (result akinet.ParsedNetworkContent, numBytesConsumed int64, err error) {
+	// Add a copy of the incoming bytes to our buffer, since the caller may
+	// discard them once they are consumed.
+	parser.allInput.Append(memview.New(append([]byte(nil), input...)))
 
 	// Wait until we have at least the TLS record header.
 	if parser.allInput.Len() < tlsRecordHeaderLength_bytes {

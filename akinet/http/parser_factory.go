@@ -1,12 +1,13 @@
 package http
 
 import (
+	"bytes"
+
 	"github.com/golang/glog"
 	"github.com/google/gopacket/reassembly"
 
 	"github.com/akitasoftware/akita-libs/akinet"
 	"github.com/akitasoftware/akita-libs/buffer_pool"
-	"github.com/akitasoftware/akita-libs/memview"
 )
 
 // Returns a factory for creating HTTP requests whose bodies will be allocated
@@ -33,36 +34,39 @@ func (httpRequestParserFactory) Name() string {
 	return "HTTP/1.x Request Parser Factory"
 }
 
-func (httpRequestParserFactory) Accepts(input memview.MemView, isEnd bool) (decision akinet.AcceptDecision, discardFront int64) {
+func (httpRequestParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (decision akinet.AcceptDecision, discardFront uint) {
 	defer func() {
 		if decision == akinet.NeedMoreData && isEnd {
 			decision = akinet.Reject
-			discardFront = input.Len()
+			discardFront = input.Remaining()
 		}
 	}()
 
-	if input.Len() < minSupportedHTTPMethodLength {
+	buf := input.Bytes()
+
+	if len(buf) < minSupportedHTTPMethodLength {
 		return akinet.NeedMoreData, 0
 	}
 
 	for _, m := range supportedHTTPMethods {
-		if start := input.Index(0, []byte(m)); start >= 0 {
-			d := hasValidHTTPRequestLine(input.SubView(start+int64(len(m)), input.Len()))
+		if start := bytes.Index(buf, []byte(m)); start >= 0 {
+			d := hasValidHTTPRequestLine(buf[start+int(len(m)):])
 			switch d {
 			case akinet.Accept:
-				return akinet.Accept, start
+				return akinet.Accept, uint(start)
 			case akinet.NeedMoreData:
-				return akinet.NeedMoreData, start
+				return akinet.NeedMoreData, uint(start)
 			}
 		}
 	}
 	// Handle the case where the suffix of input is a prefix of the method in a
 	// HTTP request line (e.g.  input=`<garbage>GE` where the next input is
 	// `T / HTTP/1.1`.
-	if input.Len() < maxSupportedHTTPMethodLength {
+	if len(buf) < maxSupportedHTTPMethodLength {
 		return akinet.NeedMoreData, 0
 	}
-	return akinet.Reject, input.Len()
+
+	return akinet.Reject, uint(len(buf))
 }
 
 func (f httpRequestParserFactory) CreateParser(id akinet.TCPBidiID, seq, ack reassembly.Sequence) akinet.TCPParser {
@@ -77,29 +81,31 @@ func (httpResponseParserFactory) Name() string {
 	return "HTTP/1.x Response Parser Factory"
 }
 
-func (httpResponseParserFactory) Accepts(input memview.MemView, isEnd bool) (decision akinet.AcceptDecision, discardFront int64) {
+func (httpResponseParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (decision akinet.AcceptDecision, discardFront uint) {
 	defer func() {
 		if decision == akinet.NeedMoreData && isEnd {
 			decision = akinet.Reject
-			discardFront = input.Len()
+			discardFront = input.Remaining()
 		}
 	}()
 
-	if input.Len() < minHTTPResponseStatusLineLength {
+	buf := input.Bytes()
+
+	if len(buf) < minHTTPResponseStatusLineLength {
 		return akinet.NeedMoreData, 0
 	}
 
 	for _, v := range []string{"HTTP/1.1", "HTTP/1.0"} {
-		if start := input.Index(0, []byte(v)); start >= 0 {
-			switch hasValidHTTPResponseStatusLine(input.SubView(start+int64(len(v)), input.Len())) {
+		if start := bytes.Index(buf, []byte(v)); start >= 0 {
+			switch hasValidHTTPResponseStatusLine(buf[uint(start)+uint(len(v)):]) {
 			case akinet.Accept:
-				return akinet.Accept, start
+				return akinet.Accept, uint(start)
 			case akinet.NeedMoreData:
-				return akinet.NeedMoreData, start
+				return akinet.NeedMoreData, uint(start)
 			}
 		}
 	}
-	return akinet.Reject, input.Len()
+	return akinet.Reject, uint(len(buf))
 }
 
 func (f httpResponseParserFactory) CreateParser(id akinet.TCPBidiID, seq, ack reassembly.Sequence) akinet.TCPParser {
@@ -108,37 +114,40 @@ func (f httpResponseParserFactory) CreateParser(id akinet.TCPBidiID, seq, ack re
 
 // Checks whether there is a valid HTTP request line as defiend in RFC 2616
 // Section 5. The input should start right after the HTTP method.
-func hasValidHTTPRequestLine(input memview.MemView) akinet.AcceptDecision {
-	if input.Len() == 0 {
+func hasValidHTTPRequestLine(input []byte) akinet.AcceptDecision {
+	if len(input) == 0 {
 		return akinet.NeedMoreData
 	}
 
 	// A space separates the HTTP method from Request-URI.
-	if input.GetByte(0) != ' ' {
+	if input[0] != ' ' {
 		glog.V(6).Info("rejecting HTTP request: lack of space between HTTP method and request-URI")
 		return akinet.Reject
 	}
 
-	nextSP := input.Index(1, []byte(" "))
+	nextSP := bytes.IndexByte(input[1:], ' ')
 	if nextSP < 0 {
 		// Could be dealing with a very long request URI.
-		if input.Len()-1 > maxHTTPRequestURILength {
+		if len(input)-1 > maxHTTPRequestURILength {
 			glog.Warning("rejecting potential HTTP request with request URI longer than ", maxHTTPRequestURILength)
 			return akinet.Reject
 		}
 		return akinet.NeedMoreData
-	} else if nextSP == 1 {
+	}
+	// Make nextSP relative to the start of input.
+	nextSP++
+	if nextSP == 1 {
 		glog.V(6).Info("rejecting HTTP request: two spaces after HTTP method")
 		return akinet.Reject
 	}
 
 	// Need at least 10 bytes to get the HTTP version on tail of the request line,
 	// for example `HTTP/1.x\r\n`
-	tail := input.SubView(nextSP+1, input.Len())
-	if tail.Len() < 10 {
+	tail := input[nextSP+1:]
+	if len(tail) < 10 {
 		return akinet.NeedMoreData
 	}
-	if tail.Index(0, []byte("HTTP/1.1\r\n")) == 0 || tail.Index(0, []byte("HTTP/1.0\r\n")) == 0 {
+	if bytes.HasPrefix(tail, []byte("HTTP/1.1\r\n")) || bytes.HasPrefix(tail, []byte("HTTP/1.0\r\n")) {
 		return akinet.Accept
 	}
 	glog.V(6).Info("rejecting HTTP request: request line does not end with HTTP version")
@@ -147,8 +156,8 @@ func hasValidHTTPRequestLine(input memview.MemView) akinet.AcceptDecision {
 
 // Checks whether there is a valid HTTP response status line as defiend in
 // RFC 2616 Section 6.1. The input should start right after the HTTP version.
-func hasValidHTTPResponseStatusLine(input memview.MemView) akinet.AcceptDecision {
-	if input.Len() < 5 {
+func hasValidHTTPResponseStatusLine(input []byte) akinet.AcceptDecision {
+	if len(input) < 5 {
 		// Need a space, 3 bytes for status code, and a space or CR.
 		return akinet.NeedMoreData
 	}
@@ -156,22 +165,22 @@ func hasValidHTTPResponseStatusLine(input memview.MemView) akinet.AcceptDecision
 	// A space separates the HTTP version from status code.
 	// The format is SP Status-Code SP Reason-Phrase CR LF
 	// Some servers do not include the second 'SP" though and skip straight to 'CR'.
-	if input.GetByte(0) != ' ' {
+	if input[0] != ' ' {
 		return akinet.Reject
 	}
-	if input.GetByte(4) != ' ' && input.GetByte(4) != '\r' {
+	if input[4] != ' ' && input[4] != '\r' {
 		return akinet.Reject
 	}
 
 	// Bytes 1-3 should be in [0-9] for HTTP status code. We don't check that the
 	// first digit is in [1-5] to allow custom status codes.
-	if !isASCIIDigit(input.GetByte(1)) || !isASCIIDigit(input.GetByte(2)) || !isASCIIDigit(input.GetByte(3)) {
+	if !isASCIIDigit(input[1]) || !isASCIIDigit(input[2]) || !isASCIIDigit(input[3]) {
 		return akinet.Reject
 	}
 
-	if input.Index(0, []byte("\r\n")) < 0 {
+	if !bytes.Contains(input, []byte("\r\n")) {
 		// Could be dealing with a very long reason phrase.
-		if input.Len()-4 > maxHTTPReasonPhraseLength {
+		if len(input)-4 > maxHTTPReasonPhraseLength {
 			glog.Warning("rejecting potential HTTP response with reason phrase longer than ", maxHTTPReasonPhraseLength)
 			return akinet.Reject
 		}
