@@ -2,7 +2,6 @@ package tls
 
 import (
 	"github.com/akitasoftware/akita-libs/akinet"
-	"github.com/akitasoftware/akita-libs/memview"
 	"github.com/google/gopacket/reassembly"
 )
 
@@ -17,12 +16,12 @@ func (*tlsClientParserFactory) Name() string {
 	return "TLS 1.2/1.3 Client Parser Factory"
 }
 
-func (factory *tlsClientParserFactory) Accepts(input memview.MemView, isEnd bool) (decision akinet.AcceptDecision, discardFront int64) {
-	decision, discardFront = factory.accepts(input)
+func (factory *tlsClientParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (decision akinet.AcceptDecision, discardFront uint) {
+	decision, discardFront = factory.accepts(input.Bytes())
 
 	if decision == akinet.NeedMoreData && isEnd {
 		decision = akinet.Reject
-		discardFront = input.Len()
+		discardFront = input.Remaining()
 	}
 
 	return decision, discardFront
@@ -56,16 +55,16 @@ var clientHelloHandshakeMask = []byte{
 	0xff, 0xff, // protocol version
 }
 
-func (*tlsClientParserFactory) accepts(input memview.MemView) (decision akinet.AcceptDecision, discardFront int64) {
-	if input.Len() < minTLSClientHelloLength_bytes {
+func (*tlsClientParserFactory) accepts(input []byte) (decision akinet.AcceptDecision, discardFront uint) {
+	if len(input) < minTLSClientHelloLength_bytes {
 		return akinet.NeedMoreData, 0
 	}
 
 	// Accept if we match a "Client Hello" handshake message. Reject if we fail to
 	// match.
 	for idx, expectedByte := range clientHelloHandshakeBytes {
-		if input.GetByte(int64(idx))&clientHelloHandshakeMask[idx] != expectedByte {
-			return akinet.Reject, input.Len()
+		if input[idx]&clientHelloHandshakeMask[idx] != expectedByte {
+			return akinet.Reject, uint(len(input))
 		}
 	}
 
