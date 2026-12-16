@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/akitasoftware/akita-libs/akinet"
-	"github.com/akitasoftware/akita-libs/memview"
 )
 
 // TODO: the nice "segment" utility from http/1 tests is not exported,
@@ -53,19 +52,20 @@ func TestHTTP2Preface(t *testing.T) {
 
 	for _, tc := range testCases {
 		var decision akinet.AcceptDecision
-		var input memview.MemView
+		var input []byte
 		var totalLen int64
 		for i, b := range tc.VerbatimInput {
 			totalLen += int64(len(b))
-			input.Append(memview.New(b))
+			input = append(input, b...)
 
 			atEnd := (i == len(tc.VerbatimInput)-1)
-			d, df := fact.Accepts(input, atEnd)
+			buf := akinet.NewParseBuffer(input)
+			d, df := fact.Accepts(&buf, atEnd)
 			decision = d
-			input = input.SubView(df, input.Len())
+			input = input[df:]
 		}
 
-		discardFront := totalLen - input.Len()
+		discardFront := totalLen - int64(len(input))
 		if tc.expectedDecision != decision {
 			t.Errorf("[%s] expected decision %s, got %s", tc.Name, tc.expectedDecision, decision)
 		}

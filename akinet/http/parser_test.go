@@ -75,6 +75,58 @@ type parseTestCase struct {
 	requiresEnd bool
 }
 
+// Feeds in to p. Returns the parse result and the bytes of in that were left
+// unconsumed.
+func parse(p *httpParser, in []byte, isEnd bool) (akinet.ParsedNetworkContent, []byte, error) {
+	buf := akinet.NewParseBuffer(in)
+	pnc, err := p.Parse(&buf, isEnd)
+	return pnc, buf.Bytes(), err
+}
+
+// Feeds a stream to p one input at a time, as a caller would: bytes p leaves
+// unconsumed are supplied again in front of the next input. Each input is
+// given to p in a fresh buffer.
+type streamParser struct {
+	p       *httpParser
+	pending []byte
+
+	// The buffer given to p on the previous call.
+	prev []byte
+
+	// The number of bytes p has consumed.
+	consumed int64
+
+	// If set, bytes are overwritten once the caller may discard them: consumed
+	// bytes as soon as Parse returns, and the rest of a buffer once it has
+	// been replaced by the next one.
+	garble bool
+}
+
+// Feeds in to p after any pending bytes. Returns the parse result and the bytes
+// left unconsumed.
+func (s *streamParser) parse(in []byte, isEnd bool) (akinet.ParsedNetworkContent, []byte, error) {
+	buf := append(append([]byte(nil), s.pending...), in...)
+	if s.garble {
+		fill(s.prev)
+	}
+
+	pnc, unused, err := parse(s.p, buf, isEnd)
+	consumed := buf[:len(buf)-len(unused)]
+	s.consumed += int64(len(consumed))
+	if s.garble {
+		fill(consumed)
+	}
+
+	s.pending, s.prev = unused, buf
+	return pnc, unused, err
+}
+
+func fill(b []byte) {
+	for k := range b {
+		b[k] = 0xff
+	}
+}
+
 // Runs c through a fresh parser for each way of segmenting its input. If
 // signalEnd is set, isEnd is passed with the last segment; otherwise the parser
 // must find the end of the message on its own.
@@ -82,10 +134,9 @@ func runParseTestCase(isRequest bool, c parseTestCase, pool buffer_pool.BufferPo
 	return runParseTestCaseWithGarble(isRequest, c, pool, signalEnd, false)
 }
 
-// Like runParseTestCase, but if garble is set, each input is given to the
-// parser as a private copy whose consumed bytes (those not returned in unused)
-// are overwritten once Parse returns. The parser may discard consumed bytes, so
-// it must not hold on to them.
+// Like runParseTestCase, but if garble is set, input bytes are overwritten as
+// soon as the caller may discard them (see streamParser), so the parser must
+// not hold on to them.
 func runParseTestCaseWithGarble(isRequest bool, c parseTestCase, pool buffer_pool.BufferPool, signalEnd bool, garble bool) error {
 	var segments <-chan []memview.MemView
 	if c.verbatimInput != nil {
@@ -101,32 +152,15 @@ func runParseTestCaseWithGarble(isRequest bool, c parseTestCase, pool buffer_poo
 
 	for inputs := range segments {
 		var pnc akinet.ParsedNetworkContent
-		var unused memview.MemView
-		var totalBytesConsumed int64
+		var unused []byte
 		var err error
 
 		inputSize := int64(0)
-		p := newHTTPParser(isRequest, testBidiID, 522, 1203, pool)
+		s := streamParser{p: newHTTPParser(isRequest, testBidiID, 522, 1203, pool), garble: garble}
 		for i, input := range inputs {
 			inputSize += input.Len()
 
-			var buf []byte
-			if garble {
-				buf = []byte(input.String())
-				input = memview.New(buf)
-			}
-
-			pnc, unused, totalBytesConsumed, err = p.Parse(input, signalEnd && i == len(inputs)-1)
-
-			if garble {
-				consumed := buf
-				if err == nil {
-					consumed = buf[:int64(len(buf))-unused.Len()]
-				}
-				for k := range consumed {
-					consumed[k] = 0xff
-				}
-			}
+			pnc, unused, err = s.parse([]byte(input.String()), signalEnd && i == len(inputs)-1)
 
 			if err != nil {
 				break
@@ -142,8 +176,8 @@ func runParseTestCaseWithGarble(isRequest bool, c parseTestCase, pool buffer_poo
 				if diff := cmp.Diff(c.expected, pnc, cmpopts.EquateEmpty(), cmpopts.IgnoreUnexported(akinet.HTTPRequest{}, akinet.HTTPResponse{})); diff != "" {
 					return fmt.Errorf("[%s] found diff: %s input=%s", c.name, diff, dump(inputs))
 				}
-				if unused.Len() != c.bytesRemaining {
-					return fmt.Errorf("[%s] expected %d bytes remaining, got %d input=%s", c.name, c.bytesRemaining, unused.Len(), dump(inputs))
+				if int64(len(unused)) != c.bytesRemaining {
+					return fmt.Errorf("[%s] expected %d bytes remaining, got %d input=%s", c.name, c.bytesRemaining, len(unused), dump(inputs))
 				}
 			}
 
@@ -160,8 +194,8 @@ func runParseTestCaseWithGarble(isRequest bool, c parseTestCase, pool buffer_poo
 		if err == nil {
 			expectedTotalBytesConsumed -= c.bytesRemaining
 		}
-		if totalBytesConsumed != expectedTotalBytesConsumed {
-			return fmt.Errorf("[%s] expected %d bytes consumed, got %d input=%s", c.name, expectedTotalBytesConsumed, totalBytesConsumed, dump(inputs))
+		if s.consumed != expectedTotalBytesConsumed {
+			return fmt.Errorf("[%s] expected %d bytes consumed, got %d input=%s", c.name, expectedTotalBytesConsumed, s.consumed, dump(inputs))
 		}
 	}
 	return nil
@@ -706,17 +740,16 @@ func TestOversizedResponse(t *testing.T) {
 		memview.New(bigPayload[1800000:2000000]),
 	}
 
-	p := newHTTPParser(false, testBidiID, 522, 1203, pool)
+	s := streamParser{p: newHTTPParser(false, testBidiID, 522, 1203, pool)}
 	var pnc akinet.ParsedNetworkContent
-	var unused memview.MemView
-	var totalBytesConsumed int64
+	var unused []byte
 
 	expectedBytesConsumed := int64(0)
 
 	for _, i := range inputs {
 		expectedBytesConsumed += i.Len()
 
-		pnc, unused, totalBytesConsumed, err = p.Parse(i, false)
+		pnc, unused, err = s.parse([]byte(i.String()), false)
 		if err != nil {
 			t.Fatalf("Got error: %v", err)
 		}
@@ -730,8 +763,8 @@ func TestOversizedResponse(t *testing.T) {
 	if pnc == nil {
 		t.Fatalf("didn't parse a packet")
 	}
-	if unused.Len() != 0 {
-		t.Errorf("unused length is %v", unused.Len())
+	if len(unused) != 0 {
+		t.Errorf("unused length is %v", len(unused))
 	}
 
 	response := pnc.(akinet.HTTPResponse)
@@ -740,8 +773,8 @@ func TestOversizedResponse(t *testing.T) {
 		t.Errorf("got packet with body length %v", response.Body.Len())
 	}
 
-	if expectedBytesConsumed != totalBytesConsumed {
-		t.Errorf("expected %d bytes consumed, but actually consumed %d bytes", expectedBytesConsumed, totalBytesConsumed)
+	if expectedBytesConsumed != s.consumed {
+		t.Errorf("expected %d bytes consumed, but actually consumed %d bytes", expectedBytesConsumed, s.consumed)
 	}
 }
 
@@ -784,7 +817,7 @@ func BenchmarkHTTPRequestParserGETNoBody(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		p := newHTTPParser(true, testBidiID, 522, 1203, pool)
-		pnc, _, _, err := p.Parse(memview.New(getNoBodyRequest), false)
+		pnc, _, err := parse(p, getNoBodyRequest, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -842,7 +875,8 @@ func TestBodyTruncatedWhenPoolExhausted(t *testing.T) {
 	trailer := "HTTP/1.1 204 No Content\r\n\r\n"
 
 	p := newHTTPParser(false, testBidiID, 522, 1203, pool)
-	pnc, unused, consumed, err := p.Parse(memview.New([]byte(msg+trailer)), false)
+	pnc, unused, err := parse(p, []byte(msg+trailer), false)
+	consumed := len(msg+trailer) - len(unused)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -855,10 +889,10 @@ func TestBodyTruncatedWhenPoolExhausted(t *testing.T) {
 	if got := resp.Body.Len(); got == 0 || got >= int64(len(body)) {
 		t.Errorf("body length = %d, want truncated to between 1 and %d", got, len(body)-1)
 	}
-	if got := unused.String(); got != trailer {
+	if got := string(unused); got != trailer {
 		t.Errorf("unused = %q, want %q", got, trailer)
 	}
-	if consumed != int64(len(msg)) {
+	if consumed != len(msg) {
 		t.Errorf("consumed %d bytes, want %d", consumed, len(msg))
 	}
 }
@@ -874,14 +908,14 @@ func TestParseErrorReleasesBody(t *testing.T) {
 
 	p := newHTTPParser(false, testBidiID, 522, 1203, pool)
 	start := fmt.Sprintf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", chunkSize, strings.Repeat("x", chunkSize))
-	if pnc, _, _, err := p.Parse(memview.New([]byte(start)), false); pnc != nil || err != nil {
+	if pnc, _, err := parse(p, []byte(start), false); pnc != nil || err != nil {
 		t.Fatalf("expected incomplete parse, got pnc=%v err=%v", pnc, err)
 	}
 	if poolHasRoom(pool, poolSize) {
 		t.Fatal("body should be holding a chunk of the pool")
 	}
 
-	if _, _, _, err := p.Parse(memview.New([]byte("zz\r\n")), false); err == nil {
+	if _, _, err := parse(p, []byte("zz\r\n"), false); err == nil {
 		t.Fatal("expected error for malformed chunk size")
 	}
 	if !poolHasRoom(pool, poolSize) {
@@ -905,13 +939,12 @@ func TestHeadersIncompleteAtEnd(t *testing.T) {
 		{true, []string{"GET / HTTP/1.1\r\nHost: example.com\r\n"}},
 		{false, []string{"HTTP/1.1 200 OK\r\n", "Content-Length: 3\r\n\r"}},
 	} {
-		p := newHTTPParser(c.isRequest, testBidiID, 522, 1203, pool)
+		s := streamParser{p: newHTTPParser(c.isRequest, testBidiID, 522, 1203, pool)}
 		var pnc akinet.ParsedNetworkContent
-		var consumed int64
 		inputSize := int64(0)
 		for i, in := range c.inputs {
 			inputSize += int64(len(in))
-			pnc, _, consumed, err = p.Parse(memview.New([]byte(in)), i == len(c.inputs)-1)
+			pnc, _, err = s.parse([]byte(in), i == len(c.inputs)-1)
 		}
 		if pnc != nil {
 			t.Errorf("%q: expected no result, got %v", c.inputs, pnc)
@@ -919,8 +952,8 @@ func TestHeadersIncompleteAtEnd(t *testing.T) {
 		if !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Errorf("%q: err = %v, want %v", c.inputs, err, io.ErrUnexpectedEOF)
 		}
-		if consumed != inputSize {
-			t.Errorf("%q: consumed %d bytes, want %d", c.inputs, consumed, inputSize)
+		if s.consumed != inputSize {
+			t.Errorf("%q: consumed %d bytes, want %d", c.inputs, s.consumed, inputSize)
 		}
 	}
 }

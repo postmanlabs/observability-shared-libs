@@ -2,11 +2,9 @@ package tls
 
 import (
 	"crypto/x509"
-	"io"
 
 	"github.com/akitasoftware/akita-libs/akid"
 	"github.com/akitasoftware/akita-libs/akinet"
-	"github.com/akitasoftware/akita-libs/memview"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
 )
@@ -19,7 +17,6 @@ func newTLSServerHelloParser(bidiID akinet.TCPBidiID) *tlsServerHelloParser {
 
 type tlsServerHelloParser struct {
 	connectionID akid.ConnectionID
-	allInput     memview.MemView
 }
 
 var _ akinet.TCPParser = (*tlsServerHelloParser)(nil)
@@ -28,118 +25,91 @@ func (*tlsServerHelloParser) Name() string {
 	return "TLS 1.2/1.3 Server-Hello Parser"
 }
 
-func (parser *tlsServerHelloParser) Parse(input memview.MemView, isEnd bool) (result akinet.ParsedNetworkContent, unused memview.MemView, totalBytesConsumed int64, err error) {
-	result, numBytesConsumed, err := parser.parse(input)
+func (parser *tlsServerHelloParser) Parse(input *akinet.ParseBuffer, isEnd bool) (result akinet.ParsedNetworkContent, err error) {
+	// Use a copy of the input buffer so that if it fails to parse, it can be thrown away and restarted on next try.
+	tmpBuf := akinet.NewParseBuffer(input.Bytes())
+
+	result, err = parser.parse(&tmpBuf)
 	// It's an error if we're at the end and we don't yet have a result.
 	if isEnd && result == nil && err == nil {
 		// We never got the full TLS record. This is an error.
 		err = errors.New("incomplete TLS record for Server Hello")
 	}
 
-	totalBytesConsumed = parser.allInput.Len()
-
 	if err != nil {
-		return result, memview.MemView{}, totalBytesConsumed, err
+		input.Advance(input.Remaining())
+		return nil, err
 	}
 
-	if result != nil {
-		unused = parser.allInput.SubView(numBytesConsumed, parser.allInput.Len())
-		totalBytesConsumed -= unused.Len()
-		return result, unused, totalBytesConsumed, nil
+	if result == nil {
+		return nil, nil
 	}
 
-	return nil, memview.MemView{}, totalBytesConsumed, nil
+	input.Advance(tmpBuf.Pos())
+	return result, nil
 }
 
-func (parser *tlsServerHelloParser) parse(input memview.MemView) (result akinet.ParsedNetworkContent, numBytesConsumed int64, err error) {
-	// Add the incoming bytes to our buffer.
-	parser.allInput.Append(input)
-
+func (parser *tlsServerHelloParser) parse(input *akinet.ParseBuffer) (result akinet.ParsedNetworkContent, err error) {
 	// Wait until we have at least the TLS record header.
-	if parser.allInput.Len() < tlsRecordHeaderLength_bytes {
-		return nil, 0, nil
+	if input.Remaining() < tlsRecordHeaderLength_bytes {
+		return nil, nil
 	}
 
 	// The last two bytes of the record header give the total length of the
 	// handshake message that appears after the record header.
-	handshakeMsgLen_bytes := parser.allInput.GetUint16(tlsRecordHeaderLength_bytes - 2)
-	handshakeMsgEndPos := int64(tlsRecordHeaderLength_bytes + handshakeMsgLen_bytes)
+	input.Advance(tlsRecordHeaderLength_bytes - 2)
 
 	// Wait until we have the full handshake record.
-	if parser.allInput.Len() < handshakeMsgEndPos {
-		return nil, 0, nil
+	// Isolate the handshake record, so that the Server Hello is not read past
+	// the end of the record. This keeps `input` at the record boundary, even if
+	// a length inside the Server Hello claims more bytes than the record holds.
+	record, err := readEnvelope16(input)
+	if err != nil {
+		return nil, nil
 	}
 
-	// Get a Memview of the handshake record.
-	buf := parser.allInput.SubView(tlsRecordHeaderLength_bytes, handshakeMsgEndPos)
-	reader := buf.CreateReader()
+	if record.Remaining() < handshakeHeaderLength_bytes+serverVersionLength_bytes+serverRandomLength_bytes+1 {
+		return nil, errors.New("malformed TLS handshake")
+	}
 
 	// Seek past some headers.
-	_, err = reader.Seek(handshakeHeaderLength_bytes+serverVersionLength_bytes+serverRandomLength_bytes, io.SeekCurrent)
-	if err != nil {
-		return nil, 0, err
-	}
+	record.Advance(handshakeHeaderLength_bytes + serverVersionLength_bytes + serverRandomLength_bytes)
 
 	// Now at the session ID, which is a variable-length vector. Seek past this.
-	// The first byte indicates the vector's length in bytes.
-	err = reader.ReadByteAndSeek()
-	if err != nil {
-		return nil, 0, err
+	if _, err := readVector8(record); err != nil {
+		return nil, err
 	}
 
 	// Seek past more headers.
-	_, err = reader.Seek(serverCiphersuiteLength_bytes+serverCompressionMethodLength_bytes, io.SeekCurrent)
-	if err != nil {
-		return nil, 0, err
+	if err := record.Advance(serverCiphersuiteLength_bytes + serverCompressionMethodLength_bytes); err != nil {
+		return nil, err
 	}
 
-	// Now at the extensions. Isolate this section in the reader. The first two
-	// bytes gives the length of the extensions in bytes.
-	_, reader, err = reader.ReadUint16AndTruncate()
+	// The first two bytes gives the length of the extensions in bytes.
+	extensionsBuf, err := readEnvelope16(record)
 	if err != nil {
-		return nil, 0, errors.New("malformed TLS message")
+		return nil, err
 	}
 
 	selectedVersion := akinet.TLS_v1_2
 	selectedProtocol := (*string)(nil)
 	dnsNames := ([]string)(nil)
 
-	for {
-		// The first two bytes of the extension give the extension type.
-		var extensionType tlsExtensionID
-		{
-			val, err := reader.ReadUint16()
-			if err == io.EOF {
-				// Out of extensions.
-				break
-			} else if err != nil {
-				return nil, 0, err
-			}
-			extensionType = tlsExtensionID(val)
-		}
-
-		// The following two bytes give the extension's content length in bytes.
-		// Isolate the extension in its own reader.
-		extensionContentLength_bytes, extensionReader, err := reader.ReadUint16AndTruncate()
+	for extensionsBuf.Remaining() > 0 {
+		extensionEnvelope, extensionType, err := readExtension(extensionsBuf)
 		if err != nil {
-			return nil, 0, err
-		}
-
-		// Seek past the extension in the main reader.
-		_, err = reader.Seek(int64(extensionContentLength_bytes), io.SeekCurrent)
-		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 
 		switch extensionType {
 		case supportedVersionsTLSExtensionID:
-			version, err := parser.parseSupportedVersionsExtension(extensionReader)
+			version, err := parser.parseSupportedVersionsExtension(extensionEnvelope)
 			if err == nil {
 				selectedVersion = version
 			}
 
 		case alpnTLSExtensionID:
-			protocol, err := parser.parseALPNExtension(extensionReader)
+			protocol, err := parser.parseALPNExtension(extensionEnvelope)
 			if err == nil {
 				selectedProtocol = &protocol
 			}
@@ -151,85 +121,55 @@ func (parser *tlsServerHelloParser) parse(input memview.MemView) (result akinet.
 		// message containing the server's certificate. Get the certificate's CN and
 		// SANs.
 
-		// Get a view of the bytes after the first handshake message.
-		buf := parser.allInput.SubView(handshakeMsgEndPos, parser.allInput.Len())
-
 		// Wait until we have at least the header for the second TLS record.
-		if buf.Len() < tlsRecordHeaderLength_bytes {
-			return nil, 0, nil
+		if input.Remaining() < tlsRecordHeaderLength_bytes {
+			return nil, nil
 		}
 
 		// Expect the first three bytes to be as follows:
 		//   0x16 - handshake record
 		//   0x0303 - protocol version 3.3 (TLS 1.2)
 		for idx, expectedByte := range []byte{0x16, 0x03, 0x03} {
-			if buf.GetByte(int64(idx)) != expectedByte {
-				return nil, 0, errors.New("expected a TLS message containing the server's certificate, but found a malformed TLS record")
+			if input.Bytes()[idx] != expectedByte {
+				return nil, errors.New("expected a TLS message containing the server's certificate, but found a malformed TLS record")
 			}
 		}
+		input.Advance(3)
 
-		// The last two bytes of the record header give the total length of the
-		// handshake message that appears after the record header.
-		handshakeMsgLen_bytes := buf.GetUint16(tlsRecordHeaderLength_bytes - 2)
-		handshakeMsgEndPos = int64(tlsRecordHeaderLength_bytes + handshakeMsgLen_bytes)
-
-		// Wait until we have the full handshake record.
-		if buf.Len() < handshakeMsgEndPos {
-			return nil, 0, nil
+		handshakeMsgBuf, err := readEnvelope16(input)
+		if err != nil {
+			return nil, nil
 		}
-
-		// Get a Memview of the handshake record.
-		buf = buf.SubView(tlsRecordHeaderLength_bytes, handshakeMsgEndPos)
-		reader := buf.CreateReader()
 
 		// The first byte of the handshake message gives its type. Expect a
 		// certificate handshake message (type 0x0b).
-		messageType, err := reader.ReadByte()
+		messageType, err := checkedReadByte(handshakeMsgBuf)
 		if err != nil {
-			return nil, 0, errors.New("expected a TLS message containing the server's certificate, but found a malformed handshake message")
+			return nil, errors.New("expected a TLS certificate handshake message, but found a malformed handshake message")
 		}
 		if messageType != 0x0b {
-			return nil, 0, errors.Errorf("expected a TLS certificate handshake message (type 13) containing the server's certificate, but found a type %d handshake message", messageType)
+			return nil, errors.Errorf("expected a TLS certificate handshake message (type 13) containing the server's certificate, but found a type %d handshake message", messageType)
 		}
 
 		// The next three bytes gives the length of the certificate message. Isolate
 		// the certificate message in the reader.
-		_, reader, err = reader.ReadUint24AndTruncate()
+		certMsg, err := readEnvelope24(handshakeMsgBuf)
 		if err != nil {
-			return nil, 0, errors.New("expected a TLS message containing the server's certificate, but found a malformed certificate handshake message")
+			return nil, errors.New("expected a TLS message containing the server's certificate, but found a malformed certificate handshake message")
 		}
 
 		// The next three bytes gives the length of the certificate data that
 		// follows. Isolate the certificate data in the reader.
-		_, reader, err = reader.ReadUint24AndTruncate()
+		certList, err := readEnvelope24(certMsg)
 		if err != nil {
-			return nil, 0, errors.New("expected a TLS message containing the server's certificate, but found a malformed certificate handshake message")
+			return nil, errors.New("expected a TLS message containing the server's certificate, but found a malformed certificate list")
 		}
 
 		// The first certificate is the one that was issued to the server, so we
 		// only need to look at that.
-
-		// The next three bytes gives the length of the first certificate.
-		var certLen_bytes int64
-		{
-			val, err := reader.ReadUint24()
-			if err != nil {
-				return nil, 0, errors.New("expected a TLS message containing the server's certificate, but found a malformed certificate handshake message")
-			}
-			certLen_bytes = int64(val)
-		}
-
-		// Extract the first certificate.
-		certBytes := make([]byte, certLen_bytes)
-		read, err := reader.Read(certBytes)
-		if read != int(certLen_bytes) || err != nil {
-			return nil, 0, errors.New("expected a TLS message containing the server's certificate, but found a malformed certificate handshake message")
-		}
-
-		var cert *x509.Certificate
-		cert, err = x509.ParseCertificate(certBytes)
+		cert, err := readCertificate(certList)
 		if err != nil {
-			return nil, 0, errors.Wrap(err, "error parsing server certificate")
+			return nil, err
 		}
 
 		dnsNames = cert.DNSNames
@@ -242,13 +182,13 @@ func (parser *tlsServerHelloParser) parse(input memview.MemView) (result akinet.
 		DNSNames:         dnsNames,
 	}
 
-	return hello, handshakeMsgEndPos, nil
+	return hello, nil
 }
 
 // Extracts the server-selected TLS version from a buffer containing a TLS
 // Supported Versions extension.
-func (*tlsServerHelloParser) parseSupportedVersionsExtension(reader *memview.MemViewReader) (selectedVersion akinet.TLSVersion, err error) {
-	selected, err := reader.ReadUint16()
+func (*tlsServerHelloParser) parseSupportedVersionsExtension(input *akinet.ParseBuffer) (selectedVersion akinet.TLSVersion, err error) {
+	selected, err := checkedReadUint16(input)
 	if err != nil {
 		return "", errors.New("malformed Supported Versions extension")
 	}
@@ -262,19 +202,33 @@ func (*tlsServerHelloParser) parseSupportedVersionsExtension(reader *memview.Mem
 
 // Extracts the server-selected application-layer protocol from a buffer
 // containing a TLS ALPN extension.
-func (*tlsServerHelloParser) parseALPNExtension(reader *memview.MemViewReader) (string, error) {
+func (*tlsServerHelloParser) parseALPNExtension(input *akinet.ParseBuffer) (string, error) {
 	// The first two bytes give the length of the rest of the ALPN extension.
 	// Isolate the rest of the extension in the reader.
-	_, reader, err := reader.ReadUint16AndTruncate()
+	extEnvelope, err := readEnvelope16(input)
 	if err != nil {
 		return "", errors.New("malformed ALPN extension")
 	}
 
-	// The next byte gives the length of the string indicating the selected
-	// protocol.
-	alpn, err := reader.ReadString_byte()
+	// The selected protocol is a vector with a one-byte length prefix.
+	alpn, err := readVector8(extEnvelope)
 	if err != nil {
 		return "", errors.New("malformed ALPN extension")
 	}
-	return alpn, nil
+	return string(alpn), nil
+}
+
+func readCertificate(buf *akinet.ParseBuffer) (*x509.Certificate, error) {
+	envelope, err := readEnvelope24(buf)
+	if err != nil {
+		return nil, errors.New("expected a TLS message containing the server's certificate, but found a malformed certificate handshake message")
+	}
+
+	var cert *x509.Certificate
+	cert, err = x509.ParseCertificate(envelope.Bytes())
+	if err != nil {
+		return nil, errors.Wrap(err, "error parsing server certificate")
+	}
+
+	return cert, nil
 }

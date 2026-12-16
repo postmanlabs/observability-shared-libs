@@ -45,19 +45,20 @@ func runAcceptTest(isRequest bool, c acceptTestCase, pool buffer_pool.BufferPool
 
 	for mvs := range segments {
 		var decision akinet.AcceptDecision
-		var input memview.MemView
+		var input []byte
 		var totalLen int64
 		for i, mv := range mvs {
 			totalLen += mv.Len()
-			input.Append(mv)
+			input = append(input, mv.String()...)
 
 			atEnd := (i == len(mvs)-1) && !c.dontMarkEnd
-			d, df := fact.Accepts(input, atEnd)
+			buf := akinet.NewParseBuffer(input)
+			d, df := fact.Accepts(&buf, atEnd)
 			decision = d
-			input = input.SubView(df, input.Len())
+			input = input[df:]
 		}
 
-		discardFront := totalLen - input.Len()
+		discardFront := totalLen - int64(len(input))
 		if c.expectedDecision != decision {
 			return fmt.Errorf("[%s] expected decision %s, got %s input=%s", c.name, c.expectedDecision, decision, dump(mvs))
 		}

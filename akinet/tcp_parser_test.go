@@ -4,20 +4,18 @@ import (
 	"testing"
 
 	"github.com/google/gopacket/reassembly"
-
-	"github.com/akitasoftware/akita-libs/memview"
 )
 
 type testFactory struct {
 	decision     AcceptDecision
-	discardFront int64
+	discardFront uint
 }
 
 func (testFactory) Name() string {
 	return "testFactory"
 }
 
-func (f testFactory) Accepts(memview.MemView, bool) (AcceptDecision, int64) {
+func (f testFactory) Accepts(*ParseBuffer, bool) (AcceptDecision, uint) {
 	return f.decision, f.discardFront
 }
 
@@ -26,26 +24,27 @@ func (f testFactory) CreateParser(_ TCPBidiID, _, _ reassembly.Sequence) TCPPars
 }
 
 func TestTCPParserFactorySelector(t *testing.T) {
-	testInput := memview.New([]byte("hello I'm test input"))
+	testInput := []byte("hello I'm test input")
+	testInputLen := uint(len(testInput))
 
 	testCases := []struct {
 		name                 string
 		facts                []TCPParserFactory
 		expectedDecision     AcceptDecision
-		expectedDiscardFront int64
+		expectedDiscardFront uint
 	}{
 		{
 			name:                 "no factories",
 			facts:                []TCPParserFactory{},
 			expectedDecision:     Reject,
-			expectedDiscardFront: testInput.Len(),
+			expectedDiscardFront: testInputLen,
 		},
 		{
 			name: "Accept",
 			facts: []TCPParserFactory{
 				testFactory{Accept, 6},
 				testFactory{NeedMoreData, 1},
-				testFactory{Reject, testInput.Len()},
+				testFactory{Reject, testInputLen},
 			},
 			expectedDecision:     Accept,
 			expectedDiscardFront: 6,
@@ -53,9 +52,9 @@ func TestTCPParserFactorySelector(t *testing.T) {
 		{
 			name: "single NeedMoreData",
 			facts: []TCPParserFactory{
-				testFactory{Reject, testInput.Len()},
+				testFactory{Reject, testInputLen},
 				testFactory{NeedMoreData, 1},
-				testFactory{Reject, testInput.Len()},
+				testFactory{Reject, testInputLen},
 			},
 			expectedDecision:     NeedMoreData,
 			expectedDiscardFront: 1,
@@ -63,10 +62,10 @@ func TestTCPParserFactorySelector(t *testing.T) {
 		{
 			name: "multiple NeedMoreData take min discard",
 			facts: []TCPParserFactory{
-				testFactory{Reject, testInput.Len()},
-				testFactory{NeedMoreData, 1},
+				testFactory{Reject, testInputLen},
 				testFactory{NeedMoreData, 10},
-				testFactory{Reject, testInput.Len()},
+				testFactory{NeedMoreData, 1},
+				testFactory{Reject, testInputLen},
 			},
 			expectedDecision:     NeedMoreData,
 			expectedDiscardFront: 1,
@@ -74,22 +73,23 @@ func TestTCPParserFactorySelector(t *testing.T) {
 		{
 			name: "reject return len of input",
 			facts: []TCPParserFactory{
-				testFactory{Reject, -1},
-				testFactory{Reject, -1},
-				testFactory{Reject, -1},
+				testFactory{Reject, 0},
+				testFactory{Reject, 0},
+				testFactory{Reject, 0},
 			},
 			expectedDecision:     Reject,
-			expectedDiscardFront: testInput.Len(),
+			expectedDiscardFront: testInputLen,
 		},
 	}
 
 	for _, c := range testCases {
 		s := TCPParserFactorySelector(c.facts)
-		_, d, df := s.Select(testInput, true)
+		input := NewParseBuffer(testInput)
+		_, d := s.Select(&input, true)
 		if c.expectedDecision != d {
 			t.Errorf("[%s] expected decision %d, got %d", c.name, c.expectedDecision, d)
 		}
-		if c.expectedDiscardFront != df {
+		if df := input.Pos(); c.expectedDiscardFront != df {
 			t.Errorf("[%s] expected discard front %d, got %d", c.name, c.expectedDiscardFront, df)
 		}
 	}
