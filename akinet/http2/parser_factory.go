@@ -30,12 +30,9 @@ var connectionPreface []byte = []byte{
 	0x0d, 0x0a, 0x53, 0x4d, 0x0d, 0x0a, 0x0d, 0x0a,
 }
 
-func (http2PrefaceParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (decision akinet.AcceptDecision, discardFront uint) {
+func (http2PrefaceParserFactory) Accepts(input *akinet.ParseBuffer) (decision akinet.AcceptDecision, discardFront uint) {
 	buf := input.Bytes()
 	if len(buf) < len(connectionPreface) {
-		if isEnd {
-			return akinet.Reject, uint(len(buf))
-		}
 		return akinet.NeedMoreData, 0
 	}
 
@@ -47,15 +44,11 @@ func (http2PrefaceParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) 
 	// leave those bytes alone. Unfortunately, bytes.Index does not return
 	// partial match locations, so here is a hack to avoid just returning
 	// (NeedMoreData, 23) all the time. We'll just look for the first byte.
-	if isEnd {
-		return akinet.Reject, uint(len(buf))
-	}
-
 	nMinus1Suffix := len(buf) - len(connectionPreface) + 1
 	if possible := bytes.IndexByte(buf[nMinus1Suffix:], connectionPreface[0]); possible >= 0 {
 		return akinet.NeedMoreData, uint(nMinus1Suffix + possible)
 	}
-	return akinet.Reject, uint(len(buf))
+	return akinet.NeedMoreData, uint(len(buf))
 }
 
 // Once we've found a HTTP/2 connection preface, the rest of the connection

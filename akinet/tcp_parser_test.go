@@ -15,7 +15,7 @@ func (testFactory) Name() string {
 	return "testFactory"
 }
 
-func (f testFactory) Accepts(*ParseBuffer, bool) (AcceptDecision, uint) {
+func (f testFactory) Accepts(*ParseBuffer) (AcceptDecision, uint) {
 	return f.decision, f.discardFront
 }
 
@@ -27,67 +27,87 @@ func TestTCPParserFactorySelector(t *testing.T) {
 	testInput := []byte("hello I'm test input")
 	testInputLen := uint(len(testInput))
 
+	acceptor := testFactory{Accept, 6}
+
 	testCases := []struct {
 		name                 string
 		facts                []TCPParserFactory
-		expectedDecision     AcceptDecision
+		expectedFactory      TCPParserFactory
 		expectedDiscardFront uint
 	}{
 		{
 			name:                 "no factories",
 			facts:                []TCPParserFactory{},
-			expectedDecision:     Reject,
+			expectedFactory:      nil,
 			expectedDiscardFront: testInputLen,
 		},
 		{
 			name: "Accept",
 			facts: []TCPParserFactory{
-				testFactory{Accept, 6},
+				acceptor,
 				testFactory{NeedMoreData, 1},
-				testFactory{Reject, testInputLen},
+				testFactory{NeedMoreData, testInputLen},
 			},
-			expectedDecision:     Accept,
+			expectedFactory:      acceptor,
 			expectedDiscardFront: 6,
 		},
 		{
-			name: "single NeedMoreData",
+			name: "Accept after NeedMoreData",
 			facts: []TCPParserFactory{
-				testFactory{Reject, testInputLen},
 				testFactory{NeedMoreData, 1},
-				testFactory{Reject, testInputLen},
+				acceptor,
 			},
-			expectedDecision:     NeedMoreData,
+			expectedFactory:      acceptor,
+			expectedDiscardFront: 6,
+		},
+		{
+			name: "single partial discard",
+			facts: []TCPParserFactory{
+				testFactory{NeedMoreData, testInputLen},
+				testFactory{NeedMoreData, 1},
+				testFactory{NeedMoreData, testInputLen},
+			},
+			expectedFactory:      nil,
 			expectedDiscardFront: 1,
 		},
 		{
 			name: "multiple NeedMoreData take min discard",
 			facts: []TCPParserFactory{
-				testFactory{Reject, testInputLen},
+				testFactory{NeedMoreData, testInputLen},
 				testFactory{NeedMoreData, 10},
 				testFactory{NeedMoreData, 1},
-				testFactory{Reject, testInputLen},
+				testFactory{NeedMoreData, testInputLen},
 			},
-			expectedDecision:     NeedMoreData,
+			expectedFactory:      nil,
 			expectedDiscardFront: 1,
 		},
 		{
-			name: "reject return len of input",
+			name: "all discard everything",
 			facts: []TCPParserFactory{
-				testFactory{Reject, 0},
-				testFactory{Reject, 0},
-				testFactory{Reject, 0},
+				testFactory{NeedMoreData, testInputLen},
+				testFactory{NeedMoreData, testInputLen},
+				testFactory{NeedMoreData, testInputLen},
 			},
-			expectedDecision:     Reject,
+			expectedFactory:      nil,
 			expectedDiscardFront: testInputLen,
+		},
+		{
+			name: "nothing discarded",
+			facts: []TCPParserFactory{
+				testFactory{NeedMoreData, testInputLen},
+				testFactory{NeedMoreData, 0},
+			},
+			expectedFactory:      nil,
+			expectedDiscardFront: 0,
 		},
 	}
 
 	for _, c := range testCases {
 		s := TCPParserFactorySelector(c.facts)
 		input := NewParseBuffer(testInput)
-		_, d := s.Select(&input, true)
-		if c.expectedDecision != d {
-			t.Errorf("[%s] expected decision %d, got %d", c.name, c.expectedDecision, d)
+		f := s.Select(&input)
+		if c.expectedFactory != f {
+			t.Errorf("[%s] expected factory %v, got %v", c.name, c.expectedFactory, f)
 		}
 		if df := input.Pos(); c.expectedDiscardFront != df {
 			t.Errorf("[%s] expected discard front %d, got %d", c.name, c.expectedDiscardFront, df)

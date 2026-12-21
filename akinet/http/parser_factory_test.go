@@ -19,7 +19,8 @@ type acceptTestCase struct {
 	expectedDecision akinet.AcceptDecision
 	expectedDF       int64 // expected discard front
 
-	// Don't signal end of the stream for this test case
+	// Don't end the stream for this test case, so bytes the factory is holding
+	// on to are not discarded.
 	dontMarkEnd bool
 }
 
@@ -47,15 +48,20 @@ func runAcceptTest(isRequest bool, c acceptTestCase, pool buffer_pool.BufferPool
 		var decision akinet.AcceptDecision
 		var input []byte
 		var totalLen int64
-		for i, mv := range mvs {
+		for _, mv := range mvs {
 			totalLen += mv.Len()
 			input = append(input, mv.String()...)
 
-			atEnd := (i == len(mvs)-1) && !c.dontMarkEnd
 			buf := akinet.NewParseBuffer(input)
-			d, df := fact.Accepts(&buf, atEnd)
+			d, df := fact.Accepts(&buf)
 			decision = d
 			input = input[df:]
+		}
+
+		// The factory holds on to a tail that may still begin a match. At the end
+		// of the stream, the caller drops whatever was not accepted.
+		if decision == akinet.NeedMoreData && !c.dontMarkEnd {
+			input = nil
 		}
 
 		discardFront := totalLen - int64(len(input))
@@ -89,13 +95,13 @@ func TestHTTPRequestParserFactoryAccepts(t *testing.T) {
 		{
 			name:             "non-supported HTTP method",
 			input:            "FOO / HTTP/1.1\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       16,
 		},
 		{
 			name:             "non-supported HTTP version",
 			input:            "GET / HTTP/0.3\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       16,
 		},
 		{
@@ -120,25 +126,25 @@ func TestHTTPRequestParserFactoryAccepts(t *testing.T) {
 				memview.New([]byte("GET /" + randomString(maxHTTPRequestURILength-100))),
 				memview.New([]byte(randomString(500))), // should reach a reject here
 			},
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       int64(len("GET /") + maxHTTPRequestURILength - 100 + 500),
 		},
 		{
 			name:             "reject stray bytes at end of request line",
 			input:            "GET / HTTP/1.1withextrastuff\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       30,
 		},
 		{
 			name:             "reject two spaces in a row after HTTP method",
 			input:            "GET  / HTTP/1.1\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       17,
 		},
 		{
 			name:             "reject garbage",
 			input:            "hello I'm garbage\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       int64(len("hello I'm garbage\r\n")),
 		},
 		{
@@ -176,7 +182,7 @@ func TestHTTPResponseParserFactoryAccepts(t *testing.T) {
 		{
 			name:             "reject invalid status code",
 			input:            "HTTP/1.1 X99 OK\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       17,
 		},
 		{
@@ -194,31 +200,31 @@ func TestHTTPResponseParserFactoryAccepts(t *testing.T) {
 				memview.New([]byte("HTTP/1.1 200 " + randomString(maxHTTPReasonPhraseLength-100))),
 				memview.New([]byte(randomString(500))), // should get rejected here
 			},
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       int64(len("HTTP/1.1 200 ") + maxHTTPReasonPhraseLength - 100 + 500),
 		},
 		{
 			name:             "reject no space between HTTP version and status code",
 			input:            "HTTP/1.1200 OK\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       int64(len("HTTP/1.1200 OK\r\n")),
 		},
 		{
 			name:             "reject no space between status code and reason phrase",
 			input:            "HTTP/1.1 200OK\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       int64(len("HTTP/1.1 200OK\r\n")),
 		},
 		{
 			name:             "reject unsupported HTTP version",
 			input:            "HTTP/0.3 200 OK\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       int64(len("HTTP/0.3 200 OK\r\n")),
 		},
 		{
 			name:             "reject garbage",
 			input:            "hello I'm garbage\r\n",
-			expectedDecision: akinet.Reject,
+			expectedDecision: akinet.NeedMoreData,
 			expectedDF:       int64(len("hello I'm garbage\r\n")),
 		},
 		{

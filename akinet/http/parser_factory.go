@@ -34,14 +34,7 @@ func (httpRequestParserFactory) Name() string {
 	return "HTTP/1.x Request Parser Factory"
 }
 
-func (httpRequestParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (decision akinet.AcceptDecision, discardFront uint) {
-	defer func() {
-		if decision == akinet.NeedMoreData && isEnd {
-			decision = akinet.Reject
-			discardFront = input.Remaining()
-		}
-	}()
-
+func (httpRequestParserFactory) Accepts(input *akinet.ParseBuffer) (decision akinet.AcceptDecision, discardFront uint) {
 	buf := input.Bytes()
 
 	if len(buf) < minSupportedHTTPMethodLength {
@@ -52,9 +45,9 @@ func (httpRequestParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (
 		if start := bytes.Index(buf, []byte(m)); start >= 0 {
 			d := hasValidHTTPRequestLine(buf[start+len(m):])
 			switch d {
-			case akinet.Accept:
+			case lineValid:
 				return akinet.Accept, uint(start)
-			case akinet.NeedMoreData:
+			case lineNeedMoreData:
 				return akinet.NeedMoreData, uint(start)
 			}
 		}
@@ -66,7 +59,7 @@ func (httpRequestParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (
 		return akinet.NeedMoreData, 0
 	}
 
-	return akinet.Reject, uint(len(buf))
+	return akinet.NeedMoreData, uint(len(buf))
 }
 
 func (f httpRequestParserFactory) CreateParser(id akinet.TCPBidiID, seq, ack reassembly.Sequence) akinet.TCPParser {
@@ -81,14 +74,7 @@ func (httpResponseParserFactory) Name() string {
 	return "HTTP/1.x Response Parser Factory"
 }
 
-func (httpResponseParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (decision akinet.AcceptDecision, discardFront uint) {
-	defer func() {
-		if decision == akinet.NeedMoreData && isEnd {
-			decision = akinet.Reject
-			discardFront = input.Remaining()
-		}
-	}()
-
+func (httpResponseParserFactory) Accepts(input *akinet.ParseBuffer) (decision akinet.AcceptDecision, discardFront uint) {
 	buf := input.Bytes()
 
 	if len(buf) < minHTTPResponseStatusLineLength {
@@ -98,31 +84,40 @@ func (httpResponseParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) 
 	for _, v := range []string{"HTTP/1.1", "HTTP/1.0"} {
 		if start := bytes.Index(buf, []byte(v)); start >= 0 {
 			switch hasValidHTTPResponseStatusLine(buf[start+len(v):]) {
-			case akinet.Accept:
+			case lineValid:
 				return akinet.Accept, uint(start)
-			case akinet.NeedMoreData:
+			case lineNeedMoreData:
 				return akinet.NeedMoreData, uint(start)
 			}
 		}
 	}
-	return akinet.Reject, uint(len(buf))
+	return akinet.NeedMoreData, uint(len(buf))
 }
 
 func (f httpResponseParserFactory) CreateParser(id akinet.TCPBidiID, seq, ack reassembly.Sequence) akinet.TCPParser {
 	return newHTTPParser(false, id, seq, ack, f.bufferPool)
 }
 
+// Result of checking a candidate HTTP request or status line.
+type lineCheck int
+
+const (
+	lineInvalid lineCheck = iota
+	lineValid
+	lineNeedMoreData
+)
+
 // Checks whether there is a valid HTTP request line as defiend in RFC 2616
 // Section 5. The input should start right after the HTTP method.
-func hasValidHTTPRequestLine(input []byte) akinet.AcceptDecision {
+func hasValidHTTPRequestLine(input []byte) lineCheck {
 	if len(input) == 0 {
-		return akinet.NeedMoreData
+		return lineNeedMoreData
 	}
 
 	// A space separates the HTTP method from Request-URI.
 	if input[0] != ' ' {
 		glog.V(6).Info("rejecting HTTP request: lack of space between HTTP method and request-URI")
-		return akinet.Reject
+		return lineInvalid
 	}
 
 	nextSP := bytes.IndexByte(input[1:], ' ')
@@ -130,64 +125,64 @@ func hasValidHTTPRequestLine(input []byte) akinet.AcceptDecision {
 		// Could be dealing with a very long request URI.
 		if len(input)-1 > maxHTTPRequestURILength {
 			glog.Warning("rejecting potential HTTP request with request URI longer than ", maxHTTPRequestURILength)
-			return akinet.Reject
+			return lineInvalid
 		}
-		return akinet.NeedMoreData
+		return lineNeedMoreData
 	}
 	// Make nextSP relative to the start of input.
 	nextSP++
 	if nextSP == 1 {
 		glog.V(6).Info("rejecting HTTP request: two spaces after HTTP method")
-		return akinet.Reject
+		return lineInvalid
 	}
 
 	// Need at least 10 bytes to get the HTTP version on tail of the request line,
 	// for example `HTTP/1.x\r\n`
 	tail := input[nextSP+1:]
 	if len(tail) < 10 {
-		return akinet.NeedMoreData
+		return lineNeedMoreData
 	}
 	if bytes.HasPrefix(tail, []byte("HTTP/1.1\r\n")) || bytes.HasPrefix(tail, []byte("HTTP/1.0\r\n")) {
-		return akinet.Accept
+		return lineValid
 	}
 	glog.V(6).Info("rejecting HTTP request: request line does not end with HTTP version")
-	return akinet.Reject
+	return lineInvalid
 }
 
 // Checks whether there is a valid HTTP response status line as defiend in
 // RFC 2616 Section 6.1. The input should start right after the HTTP version.
-func hasValidHTTPResponseStatusLine(input []byte) akinet.AcceptDecision {
+func hasValidHTTPResponseStatusLine(input []byte) lineCheck {
 	if len(input) < 5 {
 		// Need a space, 3 bytes for status code, and a space or CR.
-		return akinet.NeedMoreData
+		return lineNeedMoreData
 	}
 
 	// A space separates the HTTP version from status code.
 	// The format is SP Status-Code SP Reason-Phrase CR LF
 	// Some servers do not include the second 'SP" though and skip straight to 'CR'.
 	if input[0] != ' ' {
-		return akinet.Reject
+		return lineInvalid
 	}
 	if input[4] != ' ' && input[4] != '\r' {
-		return akinet.Reject
+		return lineInvalid
 	}
 
 	// Bytes 1-3 should be in [0-9] for HTTP status code. We don't check that the
 	// first digit is in [1-5] to allow custom status codes.
 	if !isASCIIDigit(input[1]) || !isASCIIDigit(input[2]) || !isASCIIDigit(input[3]) {
-		return akinet.Reject
+		return lineInvalid
 	}
 
 	if !bytes.Contains(input, []byte("\r\n")) {
 		// Could be dealing with a very long reason phrase.
 		if len(input)-4 > maxHTTPReasonPhraseLength {
 			glog.Warning("rejecting potential HTTP response with reason phrase longer than ", maxHTTPReasonPhraseLength)
-			return akinet.Reject
+			return lineInvalid
 		}
-		return akinet.NeedMoreData
+		return lineNeedMoreData
 	}
 
-	return akinet.Accept
+	return lineValid
 }
 
 func isASCIIDigit(b byte) bool {
