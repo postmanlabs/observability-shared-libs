@@ -127,6 +127,11 @@ type TCPParser interface {
 	// the parser know. In this case, the parser implementation must return a
 	// non-nil result or an error.
 	Parse(input *ParseBuffer, isEnd bool) (result ParsedNetworkContent, err error)
+
+	// Terminate the parsing and emit a result, if possible.
+	// Because Parse requires re-supplying previously unparsed (remaining) bytes,
+	// aborting via Parse(emtpy, true) may violate the contract.
+	Abort() ParsedNetworkContent
 }
 
 // TCPParserSelector helps to select a TCPParserFactory from a list of

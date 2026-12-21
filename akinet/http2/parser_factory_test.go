@@ -86,3 +86,26 @@ func TestHTTP2Preface(t *testing.T) {
 		}
 	}
 }
+
+// The sink reports the connection preface once, whether it is given input or
+// aborted first.
+func TestHTTP2SinkAbort(t *testing.T) {
+	f := NewHTTP2PrefaceParserFactory()
+
+	p := f.CreateParser(akinet.TCPBidiID{}, 0, 0)
+	if result := p.Abort(); result == nil || result != (akinet.HTTP2ConnectionPreface{}) {
+		t.Errorf("first Abort = %v, want connection preface", result)
+	}
+	if result := p.Abort(); result != nil {
+		t.Errorf("second Abort = %v, want (nil, nil)", result)
+	}
+
+	p = f.CreateParser(akinet.TCPBidiID{}, 0, 0)
+	input := akinet.NewParseBuffer([]byte("frames"))
+	if result, err := p.Parse(&input, false); err != nil || result != (akinet.HTTP2ConnectionPreface{}) {
+		t.Errorf("Parse = (%v, %v), want connection preface", result, err)
+	}
+	if result := p.Abort(); result != nil {
+		t.Errorf("Abort after Parse = %v, want nil", result)
+	}
+}

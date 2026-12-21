@@ -82,3 +82,15 @@ func (s *http2Sink) Parse(input *akinet.ParseBuffer, isEnd bool) (result akinet.
 	// code in stream.go can handle that, I believe.
 	return nil, nil
 }
+
+func (s *http2Sink) Abort() akinet.ParsedNetworkContent {
+	// The connection preface was seen when this parser was created, so count it
+	// even if no input was ever supplied.
+	if s.firstInput {
+		s.firstInput = false
+		return akinet.HTTP2ConnectionPreface{}
+	}
+
+	// As in Parse, there is no result once the preface has been reported.
+	return nil
+}
