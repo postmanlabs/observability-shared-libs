@@ -205,7 +205,9 @@ var _ ParsedNetworkContent = (*HTTPRequest)(nil)
 func (HTTPRequest) implParsedNetworkContent() {}
 
 func (r HTTPRequest) ReleaseBuffers() {
-	r.buffer.Release()
+	if r.buffer != nil {
+		r.buffer.Release()
+	}
 }
 
 // Returns a string key that associates this request with its corresponding
@@ -236,7 +238,9 @@ var _ ParsedNetworkContent = (*HTTPResponse)(nil)
 func (HTTPResponse) implParsedNetworkContent() {}
 
 func (r HTTPResponse) ReleaseBuffers() {
-	r.buffer.Release()
+	if r.buffer != nil {
+		r.buffer.Release()
+	}
 }
 
 // Returns a string key that associates this response with its corresponding
