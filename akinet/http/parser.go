@@ -192,6 +192,13 @@ func (p *httpParser) consume(input *akinet.ParseBuffer) (done bool, err error) {
 // Scans buf for the empty line that terminates the header block. Returns the
 // offset just past the empty line, or -1 if it has not been seen yet.
 func (p *httpParser) findHeaderEnd(buf []byte) int {
+	// The bytes left unconsumed should be supplied again, but a caller ending
+	// the stream may no longer have them, e.g. Parse(empty, true). The header
+	// block is incomplete then.
+	if p.headerScanPos > len(buf) {
+		return -1
+	}
+
 	for {
 		nl := bytes.IndexByte(buf[p.headerScanPos:], '\n')
 		if nl < 0 {
