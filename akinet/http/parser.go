@@ -163,6 +163,16 @@ func (p *httpParser) Parse(input *akinet.ParseBuffer, isEnd bool) (result akinet
 	return nil, nil
 }
 
+// Finishes the message with the bytes consumed so far. Bytes left unconsumed by
+// the last call to Parse (an incomplete header block or chunked-body line) are
+// not part of the result.
+func (p *httpParser) Abort() akinet.ParsedNetworkContent {
+	if p.state == stateHeaders {
+		return nil
+	}
+	return p.result()
+}
+
 // Feeds input to the state machine, advancing input past the bytes consumed.
 // Returns done=true once the message is complete, leaving input at the byte
 // just past the end of the message. Otherwise, all of input is consumed,

@@ -47,6 +47,13 @@ func (parser *tlsClientHelloParser) Parse(input *akinet.ParseBuffer, isEnd bool)
 	return result, nil
 }
 
+// The parser keeps no state between calls to Parse, so the Client Hello is
+// incomplete if it has not been returned yet.
+func (*tlsClientHelloParser) Abort() akinet.ParsedNetworkContent {
+	// We never got the full TLS record
+	return nil
+}
+
 func (parser *tlsClientHelloParser) parse(input *akinet.ParseBuffer) (result akinet.ParsedNetworkContent, err error) {
 	// Wait until we have at least the TLS record header.
 	if input.Remaining() < tlsRecordHeaderLength_bytes {

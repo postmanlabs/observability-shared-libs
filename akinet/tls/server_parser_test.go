@@ -211,6 +211,10 @@ func TestServerHelloParser_IncompleteMessage(t *testing.T) {
 				require.Nil(t, result, "prefix length %d", prefixLen)
 				require.Equal(t, prefix, input.Bytes(), "prefix length %d should not be consumed", prefixLen)
 
+				// Aborting instead of supplying more data is an error too.
+				result = parser.Abort()
+				require.Nil(t, result, "prefix length %d", prefixLen)
+
 				parser = newTLSServerHelloParser(testBidiID)
 				input = akinet.NewParseBuffer(prefix)
 				result, err = parser.Parse(&input, true)

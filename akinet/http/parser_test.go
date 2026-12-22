@@ -1032,6 +1032,100 @@ func TestBodyIncompleteAtEnd(t *testing.T) {
 		if err := runParseTestCase(false, c, pool, true); err != nil {
 			t.Error(err)
 		}
+		if err := runAbortTestCase(false, c, pool); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// Runs c through a fresh parser for each way of segmenting its input, without
+// signalling the end of the input. If the parser has neither a result nor an
+// error once the input runs out, it is aborted.
+func runAbortTestCase(isRequest bool, c parseTestCase, pool buffer_pool.BufferPool) error {
+	for inputs := range segment3(c.input) {
+		var pnc akinet.ParsedNetworkContent
+		var err error
+
+		s := streamParser{p: newHTTPParser(isRequest, testBidiID, 522, 1203, pool)}
+		for _, input := range inputs {
+			pnc, _, err = s.parse([]byte(input.String()), false)
+			if err != nil || pnc != nil {
+				break
+			}
+		}
+		if pnc == nil && err == nil {
+			pnc = s.p.Abort()
+		}
+
+		if err != nil {
+			if !c.expectErr {
+				return fmt.Errorf("[%s] expected no error, got: %v input=%s", c.name, err, dump(inputs))
+			}
+			continue
+		}
+		if c.expectErr {
+			return fmt.Errorf("[%s] expected error, got none input=%s", c.name, dump(inputs))
+		}
+		if pnc == nil {
+			return fmt.Errorf("[%s] no result after abort input=%s", c.name, dump(inputs))
+		}
+		diff := cmp.Diff(c.expected, pnc, cmpopts.EquateEmpty(), cmpopts.IgnoreUnexported(akinet.HTTPRequest{}, akinet.HTTPResponse{}))
+		pnc.ReleaseBuffers()
+		if diff != "" {
+			return fmt.Errorf("[%s] found diff: %s input=%s", c.name, diff, dump(inputs))
+		}
+	}
+	return nil
+}
+
+// A message framed by connection close is finished by Abort.
+func TestAbortFramedByConnectionClose(t *testing.T) {
+	pool, err := buffer_pool.MakeBufferPool(1024*1024, 4*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range responseParseTestCases() {
+		if !c.requiresEnd {
+			continue
+		}
+		if err := runAbortTestCase(false, c, pool); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// Aborting before the header block is complete is an error. The incomplete
+// header block is left unconsumed.
+func TestAbortHeadersIncomplete(t *testing.T) {
+	pool, err := buffer_pool.MakeBufferPool(1024*1024, 4*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		isRequest bool
+		inputs    []string
+	}{
+		{true, nil},
+		{true, []string{"GET / HTTP/1.1\r\n", "Host: exa"}},
+		{true, []string{"GET / HTTP/1.1\r\nHost: example.com\r\n"}},
+		{false, []string{"HTTP/1.1 200 OK\r\n", "Content-Length: 3\r\n\r"}},
+	} {
+		s := streamParser{p: newHTTPParser(c.isRequest, testBidiID, 522, 1203, pool)}
+		for _, in := range c.inputs {
+			if pnc, _, err := s.parse([]byte(in), false); pnc != nil || err != nil {
+				t.Fatalf("%q: expected incomplete parse, got pnc=%v err=%v", c.inputs, pnc, err)
+			}
+		}
+		if s.consumed != 0 {
+			t.Errorf("%q: consumed %d bytes, want 0", c.inputs, s.consumed)
+		}
+
+		pnc := s.p.Abort()
+		if pnc != nil {
+			t.Errorf("%q: expected no result, got %v", c.inputs, pnc)
+		}
 	}
 }
 
