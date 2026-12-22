@@ -130,7 +130,7 @@ type TCPParser interface {
 
 	// Terminate the parsing and emit a result, if possible.
 	// Because Parse requires re-supplying previously unparsed (remaining) bytes,
-	// aborting via Parse(emtpy, true) may violate the contract.
+	// aborting via Parse(empty, true) may violate the contract.
 	Abort() ParsedNetworkContent
 }
 
