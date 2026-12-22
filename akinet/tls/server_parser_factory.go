@@ -16,15 +16,8 @@ func (*tlsServerParserFactory) Name() string {
 	return "TLS 1.2/1.3 Server Parser Factory"
 }
 
-func (factory *tlsServerParserFactory) Accepts(input *akinet.ParseBuffer, isEnd bool) (decision akinet.AcceptDecision, discardFront uint) {
-	decision, discardFront = factory.accepts(input.Bytes())
-
-	if decision == akinet.NeedMoreData && isEnd {
-		decision = akinet.Reject
-		discardFront = input.Remaining()
-	}
-
-	return decision, discardFront
+func (factory *tlsServerParserFactory) Accepts(input *akinet.ParseBuffer) (decision akinet.AcceptDecision, discardFront uint) {
+	return factory.accepts(input.Bytes())
 }
 
 var serverHelloHandshakeBytes = []byte{
@@ -60,11 +53,11 @@ func (*tlsServerParserFactory) accepts(input []byte) (decision akinet.AcceptDeci
 		return akinet.NeedMoreData, 0
 	}
 
-	// Accept if we match a "Server Hello" handshake message. Reject if we fail to
+	// Accept if we match a "Server Hello" handshake message. Skp over if we fail to
 	// match.
 	for idx, expectedByte := range serverHelloHandshakeBytes {
 		if input[idx]&serverHelloHandshakeMask[idx] != expectedByte {
-			return akinet.Reject, uint(len(input))
+			return akinet.NeedMoreData, uint(len(input))
 		}
 	}
 

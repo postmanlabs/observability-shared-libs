@@ -41,10 +41,23 @@ func TestHTTP2Preface(t *testing.T) {
 			6,
 		},
 		{
+			// The "P" in "HTTP/1.1" could start a preface, so it is kept.
 			"http/1.1 code",
 			[][]byte{[]byte("GET /bulk/this/out/some/so/its/long HTTP/1.1\r\n")},
-			akinet.Reject,
-			46,
+			akinet.NeedMoreData,
+			39,
+		},
+		{
+			"junk only",
+			[][]byte{[]byte("abcdefghijklmnopqrstuvwxyz0123")},
+			akinet.NeedMoreData,
+			30,
+		},
+		{
+			"short junk",
+			[][]byte{[]byte("abcdef")},
+			akinet.NeedMoreData,
+			0,
 		},
 	}
 
@@ -54,13 +67,12 @@ func TestHTTP2Preface(t *testing.T) {
 		var decision akinet.AcceptDecision
 		var input []byte
 		var totalLen int64
-		for i, b := range tc.VerbatimInput {
+		for _, b := range tc.VerbatimInput {
 			totalLen += int64(len(b))
 			input = append(input, b...)
 
-			atEnd := (i == len(tc.VerbatimInput)-1)
 			buf := akinet.NewParseBuffer(input)
-			d, df := fact.Accepts(&buf, atEnd)
+			d, df := fact.Accepts(&buf)
 			decision = d
 			input = input[df:]
 		}
