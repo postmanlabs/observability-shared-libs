@@ -360,6 +360,7 @@ func (f *GeneratedFile) AddOneOf(structType reflect.Type) {
 						Fun: ast.NewIdent("Hash_Unicode"),
 						Args: []ast.Expr{
 							selector2("val", nestedField.Name),
+							bufArg(),
 						},
 					},
 				},
@@ -414,6 +415,28 @@ func byteArray() ast.Expr {
 	return &ast.ArrayType{
 		Len: nil,
 		Elt: ast.NewIdent("byte"),
+	}
+}
+
+// The caller-provided buffer that hash results are written into.
+func bufArg() ast.Expr {
+	return ast.NewIdent("buf")
+}
+
+// buf[:0], to reuse the buffer's storage for a hash result.
+func bufReset() ast.Expr {
+	return &ast.SliceExpr{
+		X:    bufArg(),
+		High: &ast.BasicLit{Kind: token.INT, Value: "0"},
+	}
+}
+
+func bufParam() *ast.Field {
+	return &ast.Field{
+		Names: []*ast.Ident{
+			ast.NewIdent("buf"),
+		},
+		Type: byteArray(),
 	}
 }
 
@@ -497,6 +520,7 @@ func hashOtherStruct(localVar string, fieldName string, fieldType string) ast.St
 					Fun: ast.NewIdent(fmt.Sprintf("Hash%v", fieldType)),
 					Args: []ast.Expr{
 						selector2(localVar, fieldName),
+						bufArg(),
 					},
 				},
 			},
@@ -510,7 +534,7 @@ func returnHash() ast.Stmt {
 			&ast.CallExpr{
 				Fun: selector2("hash", "Sum"),
 				Args: []ast.Expr{
-					ast.NewIdent("nil"),
+					bufReset(),
 				},
 			},
 		},
@@ -539,6 +563,7 @@ func hashAfterComparisonExpr(localVar string, fieldName string,
 								Fun: ast.NewIdent(hashFunction),
 								Args: []ast.Expr{
 									hashArg,
+									bufArg(),
 								},
 							},
 						},
@@ -697,7 +722,7 @@ func hashRepeatedValue(localVar string, field reflect.StructField, tag int64) as
 				&ast.CallExpr{
 					Fun: selector2("listHash", "Sum"),
 					Args: []ast.Expr{
-						ast.NewIdent("nil"),
+						bufReset(),
 					},
 				},
 			},
@@ -708,6 +733,7 @@ func hashRepeatedValue(localVar string, field reflect.StructField, tag int64) as
 		Fun: ast.NewIdent(type2HashFunc(field.Type.Elem())),
 		Args: []ast.Expr{
 			ast.NewIdent("v"),
+			bufArg(),
 		},
 	}
 
@@ -791,31 +817,35 @@ func hashMapValue(localVar string, field reflect.StructField, tag int64) ast.Stm
 					Fun: ast.NewIdent("Hash_KeyValues"),
 					Args: []ast.Expr{
 						ast.NewIdent("pairs"),
+						bufArg(),
 					},
 				},
 			},
 		},
 	}
 
-	keyHashExpr := &ast.CallExpr{
-		Fun: ast.NewIdent(type2HashFunc(field.Type.Key())),
-		Args: []ast.Expr{
-			ast.NewIdent("k"),
-		},
+	// Each hash is computed directly into its array in the pair. The arrays
+	// have exactly the capacity of a hash, so no copy or allocation is needed.
+	hashInto := func(t reflect.Type, arg string, pairField string) ast.Stmt {
+		return &ast.ExprStmt{
+			X: &ast.CallExpr{
+				Fun: ast.NewIdent(type2HashFunc(t)),
+				Args: []ast.Expr{
+					ast.NewIdent(arg),
+					&ast.SliceExpr{X: selector2("kv", pairField)},
+				},
+			},
+		}
 	}
-
-	valHashExpr := &ast.CallExpr{
-		Fun: ast.NewIdent(type2HashFunc(field.Type.Elem())),
-		Args: []ast.Expr{
-			ast.NewIdent("v"),
-		},
-	}
-
-	pairConstructor := &ast.CompositeLit{
-		Type: ast.NewIdent("KeyValuePair"),
-		Elts: []ast.Expr{
-			keyHashExpr,
-			valHashExpr,
+	declarePair := &ast.DeclStmt{
+		Decl: &ast.GenDecl{
+			Tok: token.VAR,
+			Specs: []ast.Spec{
+				&ast.ValueSpec{
+					Names: []*ast.Ident{ast.NewIdent("kv")},
+					Type:  ast.NewIdent("KeyValuePair"),
+				},
+			},
 		},
 	}
 
@@ -846,6 +876,9 @@ func hashMapValue(localVar string, field reflect.StructField, tag int64) ast.Stm
 					X:     selector2(localVar, field.Name),
 					Body: &ast.BlockStmt{
 						List: []ast.Stmt{
+							declarePair,
+							hashInto(field.Type.Key(), "k", "KeyHash"),
+							hashInto(field.Type.Elem(), "v", "ValueHash"),
 							&ast.AssignStmt{
 								Lhs: []ast.Expr{
 									ast.NewIdent("pairs"),
@@ -856,7 +889,7 @@ func hashMapValue(localVar string, field reflect.StructField, tag int64) ast.Stm
 										Fun: ast.NewIdent("append"),
 										Args: []ast.Expr{
 											ast.NewIdent("pairs"),
-											pairConstructor,
+											ast.NewIdent("kv"),
 										},
 									},
 								},
@@ -995,6 +1028,7 @@ func (f *GeneratedFile) AddHashFunc(messageType reflect.Type) {
 			Params: &ast.FieldList{
 				List: []*ast.Field{
 					nodeArg(pkg, messageName),
+					bufParam(),
 				},
 			},
 			Results: &ast.FieldList{

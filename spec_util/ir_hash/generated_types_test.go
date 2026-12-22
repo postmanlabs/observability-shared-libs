@@ -134,7 +134,7 @@ func TestPrimitives(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		hash2 := base64.URLEncoding.EncodeToString(HashPrimitive(tc.P))
+		hash2 := base64.URLEncoding.EncodeToString(HashPrimitive(tc.P, nil))
 
 		if hash1 != hash2 {
 			t.Errorf("Hashes are unequal, %v != %v", hash1, hash2)
@@ -151,7 +151,7 @@ func TestEnum(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hash2 := base64.URLEncoding.EncodeToString(HashHTTPBody(p))
+	hash2 := base64.URLEncoding.EncodeToString(HashHTTPBody(p, nil))
 
 	if hash1 != hash2 {
 		t.Errorf("Hashes are unequal, %v != %v", hash1, hash2)
@@ -172,7 +172,7 @@ func TestTwoFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash2 := base64.URLEncoding.EncodeToString(HashHTTPMeta(h))
+	hash2 := base64.URLEncoding.EncodeToString(HashHTTPMeta(h, nil))
 
 	if hash1 != hash2 {
 		t.Errorf("Hashes are unequal, %v != %v", hash1, hash2)
@@ -242,7 +242,7 @@ func TestRecursiveData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hash2 := base64.URLEncoding.EncodeToString(HashData(p))
+	hash2 := base64.URLEncoding.EncodeToString(HashData(p, nil))
 
 	if hash1 != hash2 {
 		t.Errorf("Hashes are unequal, %v != %v", hash1, hash2)
@@ -298,7 +298,7 @@ func TestData(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		hash2 := base64.URLEncoding.EncodeToString(HashData(tc.D))
+		hash2 := base64.URLEncoding.EncodeToString(HashData(tc.D, nil))
 
 		if hash1 != hash2 {
 			t.Errorf("Hashes are unequal, %v != %v", hash1, hash2)
@@ -330,9 +330,9 @@ func TestIgnoredField(t *testing.T) {
 	h2a, _ := pbhash.HashProto(m2)
 	h3a, _ := pbhash.HashProto(m3)
 
-	h1b := base64.URLEncoding.EncodeToString(HashHTTPMethodMeta(m1))
-	h2b := base64.URLEncoding.EncodeToString(HashHTTPMethodMeta(m2))
-	h3b := base64.URLEncoding.EncodeToString(HashHTTPMethodMeta(m3))
+	h1b := base64.URLEncoding.EncodeToString(HashHTTPMethodMeta(m1, nil))
+	h2b := base64.URLEncoding.EncodeToString(HashHTTPMethodMeta(m2, nil))
+	h3b := base64.URLEncoding.EncodeToString(HashHTTPMethodMeta(m3, nil))
 
 	if h1a != h2a || h2a != h3a {
 		t.Fatalf("Hashes are not identical using pbhash: %v %v %v", h1a, h2a, h3a)
@@ -378,7 +378,7 @@ func TestWitnesses(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		hash2 := base64.URLEncoding.EncodeToString(HashWitness(witness))
+		hash2 := base64.URLEncoding.EncodeToString(HashWitness(witness, nil))
 		t.Logf("Hash: %v", hash1)
 
 		if hash1 != hash2 {
@@ -389,7 +389,7 @@ func TestWitnesses(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			hash4 := base64.URLEncoding.EncodeToString(HashMethod(witness.Method))
+			hash4 := base64.URLEncoding.EncodeToString(HashMethod(witness.Method, nil))
 
 			if hash3 != hash4 {
 				t.Errorf("Method hashes are unequal, %v != %v", hash3, hash4)
@@ -397,13 +397,13 @@ func TestWitnesses(t *testing.T) {
 
 			for k, v := range witness.Method.Args {
 				expected, _ := pbhash.HashProto(v)
-				actual := base64.URLEncoding.EncodeToString(HashData(v))
+				actual := base64.URLEncoding.EncodeToString(HashData(v, nil))
 				t.Logf("arg %v expected %v actual %v", k, expected, actual)
 			}
 
 			for k, v := range witness.Method.Responses {
 				expected, _ := pbhash.HashProto(v)
-				actual := base64.URLEncoding.EncodeToString(HashData(v))
+				actual := base64.URLEncoding.EncodeToString(HashData(v, nil))
 				t.Logf("response %v expected %v actual %v", k, expected, actual)
 			}
 		}
@@ -418,7 +418,7 @@ func TestSpec(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hash2 := base64.URLEncoding.EncodeToString(HashAPISpec(spec))
+	hash2 := base64.URLEncoding.EncodeToString(HashAPISpec(spec, nil))
 
 	if hash1 != hash2 {
 		t.Errorf("Spec hashes are unequal, %v != %v", hash1, hash2)
@@ -428,9 +428,10 @@ func TestSpec(t *testing.T) {
 func BenchmarkWitnessHash(b *testing.B) {
 	witness := test.LoadWitnessFromFileOrDile("../testdata/generalize_witnesses/gitlab.1.concrete.pb.txt")
 
+	buf := make([]byte, 8)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = base64.URLEncoding.EncodeToString(HashWitness(witness))
+		_ = base64.URLEncoding.EncodeToString(HashWitness(witness, buf))
 	}
 }
 
