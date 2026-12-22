@@ -10,8 +10,8 @@ import (
 type AcceptDecision bool
 
 const (
-	NeedMoreData = false
-	Accept       = true
+	NeedMoreData AcceptDecision = false
+	Accept       AcceptDecision = true
 )
 
 func (d AcceptDecision) String() string {

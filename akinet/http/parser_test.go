@@ -958,6 +958,28 @@ func TestHeadersIncompleteAtEnd(t *testing.T) {
 	}
 }
 
+// Ending the stream without supplying again the partial header block the
+// parser left unconsumed is an error, not a panic.
+func TestHeadersIncompleteAtEndNotSuppliedAgain(t *testing.T) {
+	pool, err := buffer_pool.MakeBufferPool(1024*1024, 4*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := newHTTPParser(false, testBidiID, 522, 1203, pool)
+	if pnc, rest, err := parse(p, []byte("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n"), false); pnc != nil || err != nil || len(rest) == 0 {
+		t.Fatalf("partial header: pnc = %v, rest = %q, err = %v; want the header left unconsumed", pnc, rest, err)
+	}
+
+	pnc, _, err := parse(p, nil, true)
+	if pnc != nil {
+		t.Errorf("expected no result, got %v", pnc)
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("err = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+}
+
 // Input that ends partway through the body yields the message with as much of
 // the body as arrived.
 func TestBodyIncompleteAtEnd(t *testing.T) {
