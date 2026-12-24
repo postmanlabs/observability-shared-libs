@@ -373,7 +373,7 @@ func TestHTTPRequestParser(t *testing.T) {
 	}
 
 	for _, c := range requestParseTestCases() {
-		t.Logf(c.name)
+		t.Logf("%s", c.name)
 		if err := runParseTestCase(true, c, pool, true); err != nil {
 			t.Error(err)
 		}

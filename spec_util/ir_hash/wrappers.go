@@ -7,15 +7,18 @@ import (
 )
 
 func HashWitnessToString(w *pb.Witness) string {
-	return base64.URLEncoding.EncodeToString(HashWitness(w))
+	var buf [8]byte
+	return base64.URLEncoding.EncodeToString(HashWitness(w, buf[:]))
 }
 
 func HashDataToString(d *pb.Data) string {
-	return base64.URLEncoding.EncodeToString(HashData(d))
+	var buf [8]byte
+	return base64.URLEncoding.EncodeToString(HashData(d, buf[:]))
 }
 
 func HashDataMetaToString(d *pb.DataMeta) string {
-	return base64.URLEncoding.EncodeToString(HashDataMeta(d))
+	var buf [8]byte
+	return base64.URLEncoding.EncodeToString(HashDataMeta(d, buf[:]))
 }
 
 // TODO: take any proto.Message or interface{} and hash it?
